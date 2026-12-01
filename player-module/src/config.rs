@@ -6,8 +6,19 @@ use std::{
 
 use clap::ValueEnum;
 use serde::Deserializer;
+use toml::Value;
 
 use crate::{AudioQuality, expand_tilde};
+
+/// The top of a generated configuration file, before the first setting.
+const HEADER: &str = "\
+# qobine configuration
+# Lines starting with '#' show the default value. Remove the '#' to change a setting.
+# Command line flags override these values for a single run.
+# Changes made here need a restart.";
+
+/// The column where the trailing comment of a `[shared_playback]` value line starts.
+const TRAILING_COMMENT_COLUMN: usize = 33;
 
 /// User preferences read from the configuration file; keys missing from the file take the
 /// defaults below.
@@ -37,6 +48,8 @@ pub struct Config {
 pub struct SharedPlayback {
     pub mode: SharedPlaybackMode,
     pub device_name: String,
+    /// The Disconnect server address; an empty or whitespace-only value counts as not set.
+    #[serde(deserialize_with = "deserialize_optional_url")]
     pub disconnect_server_url: Option<String>,
 }
 
@@ -219,6 +232,138 @@ pub fn audio_quality_name(quality: AudioQuality) -> String {
     )
 }
 
+/// The full text of a freshly generated configuration file for `config`: every option documented,
+/// options at their default commented out as `# key = value` and changed ones written live as
+/// `key = value`.
+#[must_use]
+pub fn render_default(config: &Config) -> String {
+    let defaults = Config::default();
+    let shared = &config.shared_playback;
+    let shared_defaults = &defaults.shared_playback;
+
+    let url = shared
+        .disconnect_server_url
+        .as_deref()
+        .map_or_else(|| toml_string(""), toml_string);
+
+    let mode_line = value_line(
+        "mode",
+        &toml_string(mode_name(shared.mode)),
+        shared.mode == shared_defaults.mode,
+    );
+    let mode_line = format!(
+        "{mode_line}{}# none | connect | disconnect",
+        " ".repeat(
+            TRAILING_COMMENT_COLUMN
+                .saturating_sub(mode_line.chars().count())
+                .max(2)
+        )
+    );
+
+    let sections = [
+        HEADER.to_string(),
+        setting(
+            "# Highest quality to stream: mp3 | cd | hifi96 | hifi192\n\
+             # Connect controllers can change this while running; that change is not saved.",
+            &value_line(
+                "max_audio_quality",
+                &toml_string(&audio_quality_name(config.max_audio_quality)),
+                config.max_audio_quality == defaults.max_audio_quality,
+            ),
+        ),
+        setting(
+            "# Use the file based streaming endpoint (less CPU intensive)",
+            &value_line(
+                "use_file_based_streaming",
+                &Value::from(config.use_file_based_streaming).to_string(),
+                config.use_file_based_streaming == defaults.use_file_based_streaming,
+            ),
+        ),
+        setting(
+            "# Where cached audio is stored",
+            &value_line(
+                "cache_directory",
+                &toml_string(&config.cache_directory.to_string_lossy()),
+                config.cache_directory == defaults.cache_directory,
+            ),
+        ),
+        setting(
+            "# Hours before cached audio is deleted. 0 disables cleanup.",
+            &value_line(
+                "cache_ttl_hours",
+                &Value::from(i64::from(config.cache_ttl_hours)).to_string(),
+                config.cache_ttl_hours == defaults.cache_ttl_hours,
+            ),
+        ),
+        setting(
+            "# Add similar tracks when the queue runs out \
+             (starting value; toggles last for the session)",
+            &value_line(
+                "auto_play",
+                &Value::from(config.auto_play).to_string(),
+                config.auto_play == defaults.auto_play,
+            ),
+        ),
+        setting(
+            "# Pressing Enter on a track plays only that track instead of the rest of the list\n\
+             # (starting value; toggles last for the session)",
+            &value_line(
+                "play_only_selected_track",
+                &Value::from(config.play_only_selected_track).to_string(),
+                config.play_only_selected_track == defaults.play_only_selected_track,
+            ),
+        ),
+        format!(
+            "[shared_playback]\n{mode_line}\n{}\n{}\n\
+             # The disconnect password is stored in the app database, set it from preferences\n\
+             # or with --disconnect-password / QOBINE_DISCONNECT_PASSWORD.",
+            value_line(
+                "device_name",
+                &toml_string(&shared.device_name),
+                shared.device_name == shared_defaults.device_name,
+            ),
+            value_line(
+                "disconnect_server_url",
+                &url,
+                shared.disconnect_server_url == shared_defaults.disconnect_server_url,
+            )
+        ),
+    ];
+
+    let mut text = sections.join("\n\n");
+
+    text.push('\n');
+
+    text
+}
+
+/// A setting block: its description comment lines directly above its value line.
+fn setting(description: &str, line: &str) -> String {
+    format!("{description}\n{line}")
+}
+
+/// A value line: `# key = value` when it is the default, so it can be uncommented, else live.
+fn value_line(key: &str, value: &str, is_default: bool) -> String {
+    if is_default {
+        format!("# {key} = {value}")
+    } else {
+        format!("{key} = {value}")
+    }
+}
+
+/// A string as a TOML basic or literal string, quoted and escaped by the `toml` crate.
+fn toml_string(value: &str) -> String {
+    Value::from(value).to_string()
+}
+
+const fn mode_name(mode: SharedPlaybackMode) -> &'static str {
+    match mode {
+        SharedPlaybackMode::None => "none",
+        SharedPlaybackMode::Connect => "connect",
+        SharedPlaybackMode::Disconnect => "disconnect",
+    }
+}
+
 /// `$XDG_CONFIG_HOME/qobine/config.toml` when that variable is set, non-empty and absolute;
 /// otherwise `<home>/.config/qobine/config.toml` on every OS, not the platform config directory.
 fn resolve_config_path(
@@ -232,14 +377,6 @@ fn resolve_config_path(
         .or_else(|| home.map(|home| home.join(".config")))?;
 
     Some(base.join("qobine").join("config.toml"))
-}
-
-/// Only the `[shared_playback]` table, so it can be read from the file text on its own and keep
-/// line numbers in its errors.
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct SharedPlaybackSection {
-    shared_playback: SharedPlayback,
 }
 
 /// The error message prefixed with the 1-based line it points at, when the error knows where it is.
@@ -273,6 +410,23 @@ where
     Ok(expand_tilde(&path))
 }
 
+fn deserialize_optional_url<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let url = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+
+    Ok(url.filter(|url| !url.trim().is_empty()))
+}
+
+/// Only the `[shared_playback]` table, so it can be read from the file text on its own and keep
+/// line numbers in its errors.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct SharedPlaybackSection {
+    shared_playback: SharedPlayback,
+}
+
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
@@ -284,6 +438,81 @@ mod tests {
         assert_eq!(loaded.warnings, []);
 
         loaded.config
+    }
+
+    fn absolute_dir() -> PathBuf {
+        std::env::temp_dir().join("xdg-config")
+    }
+
+    fn home_dir() -> PathBuf {
+        std::env::temp_dir().join("home")
+    }
+
+    fn home_based_path() -> PathBuf {
+        home_dir()
+            .join(".config")
+            .join("qobine")
+            .join("config.toml")
+    }
+
+    fn parse_loaded(input: &str) -> LoadedConfig {
+        LoadedConfig::parse(input, Path::new("config.toml"))
+    }
+
+    fn section_warning(section: &str, warnings: &[ConfigWarning]) -> bool {
+        warnings.iter().any(
+            |warning| matches!(warning, ConfigWarning::InvalidSection { section: name, .. } if name == section),
+        )
+    }
+
+    fn unique_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("qobine-config-{name}-{}", std::process::id()))
+    }
+
+    fn reason_of(warning: &ConfigWarning) -> &str {
+        match warning {
+            ConfigWarning::Unreadable { reason, .. }
+            | ConfigWarning::InvalidSyntax { reason, .. }
+            | ConfigWarning::InvalidSection { reason, .. } => reason,
+        }
+    }
+
+    fn is_value_line(line: &str) -> bool {
+        let Some((key, _)) = line.split_once(" = ") else {
+            return false;
+        };
+
+        !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    }
+
+    fn uncomment(text: &str) -> String {
+        let mut lines: Vec<&str> = text
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest) if is_value_line(rest) => rest,
+                _ => line,
+            })
+            .collect();
+
+        lines.push("");
+
+        lines.join("\n")
+    }
+
+    fn non_default_config() -> Config {
+        Config {
+            max_audio_quality: AudioQuality::CD,
+            use_file_based_streaming: true,
+            cache_directory: PathBuf::from("C:\\music\\cache"),
+            cache_ttl_hours: 5,
+            auto_play: true,
+            play_only_selected_track: true,
+            shared_playback: SharedPlayback {
+                mode: SharedPlaybackMode::Disconnect,
+                device_name: "kit\"chen".to_string(),
+                disconnect_server_url: Some("http://localhost:1".to_string()),
+            },
+        }
     }
 
     #[test]
@@ -387,6 +616,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_or_blank_disconnect_server_url_loads_as_none() {
+        for url in ["", "   "] {
+            let config = parse(&format!(
+                "[shared_playback]\ndisconnect_server_url = \"{url}\""
+            ));
+
+            assert_eq!(config.shared_playback.disconnect_server_url, None);
+        }
+    }
+
+    #[test]
     fn a_tilde_in_the_cache_directory_is_expanded() {
         let config = parse("cache_directory = \"~/music-cache\"");
 
@@ -402,21 +642,6 @@ mod tests {
         let config = parse("cache_directory = \"/var/cache/qobine\"");
 
         assert_eq!(config.cache_directory, PathBuf::from("/var/cache/qobine"));
-    }
-
-    fn absolute_dir() -> PathBuf {
-        std::env::temp_dir().join("xdg-config")
-    }
-
-    fn home_dir() -> PathBuf {
-        std::env::temp_dir().join("home")
-    }
-
-    fn home_based_path() -> PathBuf {
-        home_dir()
-            .join(".config")
-            .join("qobine")
-            .join("config.toml")
     }
 
     #[test]
@@ -464,20 +689,6 @@ mod tests {
             path,
             Some(absolute_dir().join("qobine").join("config.toml"))
         );
-    }
-
-    fn parse_loaded(input: &str) -> LoadedConfig {
-        LoadedConfig::parse(input, Path::new("config.toml"))
-    }
-
-    fn section_warning(section: &str, warnings: &[ConfigWarning]) -> bool {
-        warnings.iter().any(
-            |warning| matches!(warning, ConfigWarning::InvalidSection { section: name, .. } if name == section),
-        )
-    }
-
-    fn unique_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("qobine-config-{name}-{}", std::process::id()))
     }
 
     #[test]
@@ -554,7 +765,16 @@ mod tests {
     #[test]
     fn unknown_keys_and_tables_are_ignored() {
         let loaded = parse_loaded(
-            "auto_play = true\nsomething = 1\n[something_else]\nkey = \"value\"\n[shared_playback]\nextra = true",
+            r#"
+auto_play = true
+something = 1
+
+[something_else]
+key = "value"
+
+[shared_playback]
+extra = true
+"#,
         );
 
         assert_eq!(loaded.state, ConfigFileState::Loaded);
@@ -565,7 +785,19 @@ mod tests {
     #[test]
     fn a_valid_full_file_loads_without_warnings() {
         let loaded = parse_loaded(
-            "max_audio_quality = \"cd\"\nuse_file_based_streaming = true\ncache_directory = \"/var/cache/qobine\"\ncache_ttl_hours = 5\nauto_play = true\nplay_only_selected_track = true\n\n[shared_playback]\nmode = \"disconnect\"\ndevice_name = \"kitchen\"\ndisconnect_server_url = \"http://localhost:1\"",
+            r#"
+max_audio_quality = "cd"
+use_file_based_streaming = true
+cache_directory = "/var/cache/qobine"
+cache_ttl_hours = 5
+auto_play = true
+play_only_selected_track = true
+
+[shared_playback]
+mode = "disconnect"
+device_name = "kitchen"
+disconnect_server_url = "http://localhost:1"
+"#,
         );
 
         assert_eq!(loaded.state, ConfigFileState::Loaded);
@@ -637,14 +869,6 @@ mod tests {
         );
     }
 
-    fn reason_of(warning: &ConfigWarning) -> &str {
-        match warning {
-            ConfigWarning::Unreadable { reason, .. }
-            | ConfigWarning::InvalidSyntax { reason, .. }
-            | ConfigWarning::InvalidSection { reason, .. } => reason,
-        }
-    }
-
     #[test]
     fn a_syntax_error_reports_its_line() {
         let loaded = parse_loaded("auto_play = true\ncache_ttl_hours == 1\n");
@@ -686,13 +910,83 @@ mod tests {
 
     #[test]
     fn two_bad_sections_give_two_warnings() {
-        let loaded =
-            parse_loaded("cache_ttl_hours = \"abc\"\n[shared_playback]\nmode = \"both\"\n");
+        let loaded = parse_loaded(
+            r#"
+cache_ttl_hours = "abc"
+
+[shared_playback]
+mode = "both"
+"#,
+        );
 
         assert_eq!(loaded.state, ConfigFileState::Loaded);
         assert_eq!(loaded.warnings.len(), 2);
         assert!(section_warning("general settings", &loaded.warnings));
         assert!(section_warning("[shared_playback]", &loaded.warnings));
         assert_eq!(loaded.config, Config::default());
+    }
+
+    #[test]
+    fn the_default_render_parses_to_the_defaults() {
+        let loaded = parse_loaded(&render_default(&Config::default()));
+
+        assert_eq!(loaded.warnings, []);
+        assert_eq!(loaded.state, ConfigFileState::Loaded);
+        assert_eq!(loaded.config, Config::default());
+    }
+
+    #[test]
+    fn the_default_render_has_no_live_values() {
+        let text = render_default(&Config::default());
+
+        assert_eq!(text.lines().filter(|line| is_value_line(line)).count(), 0);
+        assert!(text.lines().any(|line| line == "[shared_playback]"));
+    }
+
+    #[test]
+    fn a_non_default_config_renders_live_and_round_trips() {
+        let config = non_default_config();
+
+        let text = render_default(&config);
+        let loaded = parse_loaded(&text);
+
+        assert_eq!(loaded.warnings, []);
+        assert_eq!(loaded.config, config);
+        assert_eq!(text.lines().filter(|line| is_value_line(line)).count(), 9);
+    }
+
+    #[test]
+    fn uncommenting_every_value_line_gives_the_defaults() {
+        let loaded = parse_loaded(&uncomment(&render_default(&Config::default())));
+
+        assert_eq!(loaded.warnings, []);
+        assert_eq!(loaded.state, ConfigFileState::Loaded);
+
+        assert_eq!(loaded.config, Config::default());
+    }
+
+    #[test]
+    fn a_single_changed_field_renders_exactly_one_live_line() {
+        let config = Config {
+            cache_ttl_hours: 5,
+            ..Config::default()
+        };
+
+        let text = render_default(&config);
+        let live: Vec<&str> = text.lines().filter(|line| is_value_line(line)).collect();
+
+        assert_eq!(live, ["cache_ttl_hours = 5"]);
+        assert_eq!(parse_loaded(&text).config, config);
+    }
+
+    #[test]
+    fn the_render_ends_with_one_newline_and_has_no_trailing_whitespace() {
+        for config in [Config::default(), non_default_config()] {
+            let text = render_default(&config);
+
+            assert!(text.ends_with('\n'));
+            assert!(!text.ends_with("\n\n"));
+            assert!(text.lines().all(|line| line == line.trim_end()));
+        }
     }
 }
