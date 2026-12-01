@@ -43,6 +43,7 @@ pub fn init(
     shared_devices_rx: watch::Receiver<Vec<SharedPlaybackDevice>>,
     set_active_device_tx: mpsc::UnboundedSender<SharedPlaybackDeviceId>,
     shared_playback_config_sender: watch::Sender<SharedPlaybackConfig>,
+    startup_warnings: Vec<String>,
 ) -> AppResult<()> {
     libadwaita::init().map_err(|err| PlayerError::Gtk {
         message: err.to_string(),
@@ -57,6 +58,13 @@ pub fn init(
     let (login_sender, mut login_receiver) = mpsc::unbounded_channel::<String>();
     let (ui_sender, ui_receiver) = mpsc::unbounded_channel::<UiEvent>();
     let ui_receiver = RefCell::new(Some(ui_receiver));
+
+    // The channel holds these until the window exists and starts reading it.
+    for warning in startup_warnings {
+        if let Err(err) = ui_sender.send(UiEvent::Toast(warning)) {
+            tracing::error!("{err}");
+        }
+    }
 
     let app_id_for_window = app_id.clone();
 

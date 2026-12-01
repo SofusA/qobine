@@ -3,8 +3,8 @@ use cli_module::ConnectArgs;
 use cli_module::GpioArgs;
 use cli_module::{
     DelayArgs, DisconnectArgs, ParsedDisconnect, RfidArgs, SharedArgs, SharedCommands,
-    SharedPlaybackConfig, create_player, default_audio_quality, get_client, handle_shared_commands,
-    parse_disconnect_args, spawn_clean_up,
+    SharedPlaybackConfig, apply_cli_overrides, create_player, get_client, handle_shared_commands,
+    load_config, parse_disconnect_args, shared_playback_from_config, spawn_clean_up,
 };
 use rfid_module::{RfidState, spawn_rfid};
 use std::sync::Arc;
@@ -78,13 +78,17 @@ pub async fn run() -> AppResult<()> {
         return Ok(());
     }
 
+    let mut startup = load_config(&database).await;
+    apply_cli_overrides(&mut startup.config, &args.shared);
+    let config = startup.config;
+
     let (exit_sender, exit_receiver) = broadcast::channel(5);
 
-    let max_audio_quality = default_audio_quality(&database, args.shared.max_audio_quality).await?;
+    let max_audio_quality = config.max_audio_quality;
     let client = get_client(
         &database,
         max_audio_quality,
-        args.shared.file_based_streaming,
+        config.use_file_based_streaming,
         headless,
     )
     .await?;
@@ -93,7 +97,7 @@ pub async fn run() -> AppResult<()> {
     let broadcast = Arc::new(NotificationBroadcast::new());
 
     let mut player = create_player(
-        args.shared.audio_cache,
+        &config,
         database.clone(),
         client.clone(),
         broadcast.clone(),
@@ -118,7 +122,18 @@ pub async fn run() -> AppResult<()> {
             args.connect.name_args.connect_name.clone(),
         ))
     } else {
-        None
+        let disconnect_password = database.get_configuration().await?.disconnect_password;
+        let (shared_playback_config, warning) =
+            shared_playback_from_config(&config, disconnect_password);
+
+        if let Some(warning) = warning {
+            tracing::warn!("{warning}");
+        }
+
+        match shared_playback_config {
+            SharedPlaybackConfig::None => None,
+            shared_playback_config => Some(shared_playback_config),
+        }
     };
 
     let shared_playback_enabled = shared_playback_config.is_some();
@@ -232,7 +247,7 @@ pub async fn run() -> AppResult<()> {
         spawn_mpris(&player, &exit_sender, "qobine".to_string());
     }
 
-    spawn_clean_up(database, args.shared.audio_cache_time_to_live);
+    spawn_clean_up(database, config.cache_ttl_hours);
     player.player_loop(exit_receiver).await?;
 
     Ok(())

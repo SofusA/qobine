@@ -1,4 +1,4 @@
-use cli_module::{ParsedDisconnect, SharedPlaybackConfig, create_player, spawn_clean_up_mut};
+use cli_module::{create_player, load_config, shared_playback_from_config, spawn_clean_up_mut};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use controls_module::StatusReceiver;
 #[cfg(target_os = "linux")]
@@ -25,15 +25,18 @@ pub async fn run() -> AppResult<()> {
 
     let database = Arc::new(Database::new().await?);
 
+    let startup = load_config(&database).await;
+    let config = startup.config;
+    let mut startup_warnings = startup.warnings;
+
     let (exit_sender, exit_receiver) = broadcast::channel(5);
 
     let credentials = database.get_credentials().await?;
-    let configuration = database.get_configuration().await?;
 
     let client = Arc::new(StreamClient::new(
         credentials,
-        configuration.max_audio_quality,
-        configuration.use_file_based_streaming,
+        config.max_audio_quality,
+        config.use_file_based_streaming,
         database.clone(),
     ));
     let app_id = client.app_id().await?;
@@ -41,7 +44,7 @@ pub async fn run() -> AppResult<()> {
     let broadcast = Arc::new(NotificationBroadcast::new());
 
     let mut player = create_player(
-        None,
+        &config,
         database.clone(),
         client.clone(),
         broadcast.clone(),
@@ -61,35 +64,12 @@ pub async fn run() -> AppResult<()> {
     }
 
     let (ttl_tx, ttl_rx) = mpsc::unbounded_channel::<u32>();
-    spawn_clean_up_mut(
-        database.clone(),
-        Some(configuration.cache_ttl_hours),
-        ttl_rx,
-    );
+    spawn_clean_up_mut(database.clone(), Some(config.cache_ttl_hours), ttl_rx);
 
-    let shared_playback_config = if configuration.enable_connect {
-        match configuration.device_name.clone() {
-            Some(device_name) => SharedPlaybackConfig::Connect(device_name),
-            None => SharedPlaybackConfig::None,
-        }
-    } else if configuration.enable_disconnect {
-        match (
-            configuration.disconnect_server_url.clone(),
-            configuration.disconnect_password.clone(),
-            configuration.device_name.clone(),
-        ) {
-            (Some(server_url), Some(password), Some(device_name)) => {
-                SharedPlaybackConfig::Disconnect(ParsedDisconnect {
-                    server_url,
-                    password,
-                    device_name,
-                })
-            }
-            _ => SharedPlaybackConfig::None,
-        }
-    } else {
-        SharedPlaybackConfig::None
-    };
+    let disconnect_password = database.get_configuration().await?.disconnect_password;
+    let (shared_playback_config, shared_playback_warning) =
+        shared_playback_from_config(&config, disconnect_password);
+    startup_warnings.extend(shared_playback_warning);
 
     let (shared_playback_config_tx, shared_playback_config_rx) =
         watch::channel(shared_playback_config);
@@ -105,7 +85,7 @@ pub async fn run() -> AppResult<()> {
             shared_playback_player,
             shared_playback_client,
             shared_playback_config_rx,
-            configuration.max_audio_quality,
+            config.max_audio_quality,
             shared_devices_tx,
             activate_shared_device_rx,
             39621,
@@ -140,6 +120,7 @@ pub async fn run() -> AppResult<()> {
             shared_devices_rx,
             activate_shared_device_tx,
             shared_playback_config_tx,
+            startup_warnings,
         ) {
             _ = exit_sender.send(true);
             eprintln!("{err}");

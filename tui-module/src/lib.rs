@@ -7,8 +7,11 @@ use controls_module::{
 };
 use favorites::FavoritesState;
 use player_module::{
-    AppResult, client::StreamClient, database::Database, error::PlayerError,
-    notification::NotificationBroadcast,
+    AppResult,
+    client::StreamClient,
+    database::Database,
+    error::PlayerError,
+    notification::{Notification, NotificationBroadcast},
 };
 use queue::QueueState;
 use ratatui::{prelude::*, widgets::Paragraph};
@@ -49,6 +52,7 @@ pub async fn init(
     connect_available_devices: watch::Receiver<Vec<SharedPlaybackDevice>>,
     activate_connect_device: mpsc::UnboundedSender<SharedPlaybackDeviceId>,
     shared_playback_config_sender: watch::Sender<SharedPlaybackConfig>,
+    startup_warnings: Vec<String>,
 ) -> AppResult<()> {
     let mut terminal = ratatui::init();
 
@@ -104,6 +108,12 @@ pub async fn init(
         activate_connect_device,
         shared_playback_config_sender,
     };
+
+    // The broadcast drops messages nobody has subscribed to yet, so startup warnings go straight
+    // into the list.
+    for warning in startup_warnings {
+        app.notifications.push(Notification::Warning(warning));
+    }
 
     app.update_favorites().await;
 

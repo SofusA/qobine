@@ -1,8 +1,8 @@
 #[cfg(feature = "gpio")]
 use cli_module::GpioArgs;
 use cli_module::{
-    ConnectNameArgs, DelayArgs, SharedArgs, SharedCommands, create_player, default_audio_quality,
-    get_client, handle_shared_commands, spawn_clean_up,
+    ConnectNameArgs, DelayArgs, SharedArgs, SharedCommands, apply_cli_overrides, create_player,
+    get_client, handle_shared_commands, load_config, spawn_clean_up,
 };
 use player_module::{
     AppResult, client::StreamClient, database::Database, notification::NotificationBroadcast,
@@ -65,21 +65,25 @@ pub async fn run() -> AppResult<()> {
         return Ok(());
     }
 
+    let mut startup = load_config(&database).await;
+    apply_cli_overrides(&mut startup.config, &args.shared);
+    let config = startup.config;
+
     let (exit_sender, exit_receiver) = broadcast::channel(5);
 
-    let max_audio_quality = default_audio_quality(&database, args.shared.max_audio_quality).await?;
+    let max_audio_quality = config.max_audio_quality;
     let client = if args.no_login {
         StreamClient::new(
             None,
             max_audio_quality,
-            args.shared.file_based_streaming,
+            config.use_file_based_streaming,
             database.clone(),
         )
     } else {
         get_client(
             &database,
             max_audio_quality,
-            args.shared.file_based_streaming,
+            config.use_file_based_streaming,
             headless,
         )
         .await?
@@ -89,7 +93,7 @@ pub async fn run() -> AppResult<()> {
     let broadcast = Arc::new(NotificationBroadcast::new());
 
     let mut player = create_player(
-        args.shared.audio_cache,
+        &config,
         database.clone(),
         client.clone(),
         broadcast.clone(),
@@ -142,7 +146,7 @@ pub async fn run() -> AppResult<()> {
         });
     }
 
-    spawn_clean_up(database, args.shared.audio_cache_time_to_live);
+    spawn_clean_up(database, config.cache_ttl_hours);
     player.player_loop(exit_receiver).await?;
 
     Ok(())
