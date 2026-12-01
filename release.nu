@@ -1,24 +1,19 @@
-let date = (date now | format date "%Y-%m-%d")
-let cargo_version = ($date | str replace -a "-" ".")
+let date = date now | format date "%Y-%m-%d"
+let cargo_version = $date | str replace -a "-" "."
 let tag = $"v($date)"
-
 let unreleased = "unreleased.md"
 let release_notes = $"($date).md"
 
 # Ensure unreleased.md exists
 if not ($unreleased | path exists) {
-    error make {
-        msg: $"Missing ($unreleased)"
-    }
+    error make {msg: $"Missing ($unreleased)"}
 }
 
 # Ensure working copy is clean
-let diff = (jj diff --summary | str trim)
+let diff = jj diff --summary | str trim
 
 if ($diff | is-not-empty) {
-    error make {
-        msg: "Working copy contains changes."
-    }
+    error make {msg: "Working copy contains changes."}
 }
 
 # Rename release notes
@@ -29,7 +24,7 @@ mv $unreleased $release_notes
 
 # Update Cargo version
 open Cargo.toml
-| update package.version $cargo_version
+| update workspace.package.version $cargo_version
 | save --force Cargo.toml
 
 # Commit release metadata
