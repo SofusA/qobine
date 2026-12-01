@@ -32,7 +32,6 @@ pub fn spawn_mpris(player: &Player, exit_sender: &ExitSender, mpris_name: String
         )
         .await
         {
-            _ = exit_sender.send(true);
             eprintln!("{err}");
         }
     });
