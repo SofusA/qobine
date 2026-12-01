@@ -59,7 +59,7 @@ pub async fn run() -> AppResult<()> {
         return Ok(());
     }
 
-    let mut startup = load_config(&database).await;
+    let mut startup = load_config();
     apply_cli_overrides(&mut startup.config, &args.shared);
     let config = startup.config;
 
@@ -93,9 +93,9 @@ pub async fn run() -> AppResult<()> {
     )
     .await?;
 
-    let disconnect_args = parse_disconnect_args(args.disconnect);
+    let disconnect_overrides = parse_disconnect_args(args.disconnect);
 
-    let shared_playback_config = if let Some(disconnect) = disconnect_args.as_ref() {
+    let shared_playback_config = if let Some(disconnect) = disconnect_overrides.parsed.as_ref() {
         Some(SharedPlaybackConfig::Disconnect(ParsedDisconnect {
             server_url: disconnect.server_url.clone(),
             password: disconnect.password.clone(),
@@ -106,7 +106,10 @@ pub async fn run() -> AppResult<()> {
             args.connect.name_args.connect_name.clone(),
         ))
     } else {
-        let disconnect_password = database.get_configuration().await?.disconnect_password;
+        let disconnect_password = match disconnect_overrides.password {
+            Some(password) => Some(password),
+            None => database.get_disconnect_password().await?,
+        };
         let (shared_playback_config, warning) =
             shared_playback_from_config(&config, disconnect_password);
 

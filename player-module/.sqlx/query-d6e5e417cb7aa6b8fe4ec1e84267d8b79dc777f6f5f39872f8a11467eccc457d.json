@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "select disconnect_password from credentials where rowid = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "disconnect_password",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "d6e5e417cb7aa6b8fe4ec1e84267d8b79dc777f6f5f39872f8a11467eccc457d"
+}

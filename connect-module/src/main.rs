@@ -65,7 +65,7 @@ pub async fn run() -> AppResult<()> {
         return Ok(());
     }
 
-    let mut startup = load_config(&database).await;
+    let mut startup = load_config();
     apply_cli_overrides(&mut startup.config, &args.shared);
     let config = startup.config;
 

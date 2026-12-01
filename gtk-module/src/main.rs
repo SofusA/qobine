@@ -25,7 +25,7 @@ pub async fn run() -> AppResult<()> {
 
     let database = Arc::new(Database::new().await?);
 
-    let startup = load_config(&database).await;
+    let startup = load_config();
     let config = startup.config;
     let config_path = startup.path;
     let mut startup_warnings = startup.warnings;
@@ -67,7 +67,7 @@ pub async fn run() -> AppResult<()> {
     let (ttl_tx, ttl_rx) = mpsc::unbounded_channel::<u32>();
     spawn_clean_up_mut(database.clone(), Some(config.cache_ttl_hours), ttl_rx);
 
-    let disconnect_password = database.get_configuration().await?.disconnect_password;
+    let disconnect_password = database.get_disconnect_password().await?;
     let (shared_playback_config, shared_playback_warning) =
         shared_playback_from_config(&config, disconnect_password.clone());
     startup_warnings.extend(shared_playback_warning);

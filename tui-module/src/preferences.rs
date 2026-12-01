@@ -879,17 +879,7 @@ impl PreferencesState {
             return;
         }
 
-        let server_url = self.disconnect_server_url.value().trim();
-        let device_name = self.disconnect_device_name.value().trim();
-
-        match database
-            .set_disconnect_config(
-                server_url,
-                password.as_deref().unwrap_or_default(),
-                device_name,
-            )
-            .await
-        {
+        match database.set_disconnect_password(password.as_deref()).await {
             Ok(()) => self.saved_disconnect_password = password,
             Err(err) => {
                 notifications.push(Notification::Warning(format!(

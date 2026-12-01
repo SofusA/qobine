@@ -56,7 +56,7 @@ pub async fn run() -> AppResult<()> {
         return Ok(());
     }
 
-    let mut startup = load_config(&database).await;
+    let mut startup = load_config();
     apply_cli_overrides(&mut startup.config, &args.shared);
     let config = startup.config;
     let config_path = startup.path;
@@ -87,7 +87,7 @@ pub async fn run() -> AppResult<()> {
     )
     .await?;
 
-    let disconnect_password = database.get_configuration().await?.disconnect_password;
+    let disconnect_password = database.get_disconnect_password().await?;
     let (shared_playback_config, shared_playback_warning) =
         shared_playback_from_config(&config, disconnect_password.clone());
     startup_warnings.extend(shared_playback_warning);

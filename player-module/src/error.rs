@@ -44,6 +44,13 @@ pub enum PlayerError {
     DatabaseConnectError,
     #[snafu(display("Unable to migrate database to latest version"))]
     DatabaseMigrationError,
+    #[snafu(display(
+        "Unable to move settings to the config file {path}, nothing was changed: {reason}"
+    ))]
+    ConfigMigrationError {
+        path: String,
+        reason: String,
+    },
     #[snafu(display("Unable to find database location"))]
     DatabaseLocationError,
     #[snafu(display("Database error: {source}"))]

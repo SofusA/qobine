@@ -3,10 +3,10 @@ use player_module::{
     AppResult, AudioQuality,
     client::StreamClient,
     config::{
-        Config, ConfigFileState, LoadedConfig, Setting, SharedPlayback, SharedPlaybackMode,
-        config_path, save, write_default,
+        Config, ConfigFileState, LoadedConfig, Setting, SharedPlaybackMode, config_path, save,
+        write_default,
     },
-    database::{Configuration, Database},
+    database::Database,
     notification::NotificationBroadcast,
     player::Player,
 };
@@ -99,8 +99,8 @@ pub struct DisconnectArgs {
     #[clap(long)]
     disconnect_device_name: Option<String>,
 
-    /// Disconnect password
-    #[clap(long)]
+    /// Disconnect password; on its own it only replaces the stored password
+    #[clap(long, env = "QOBINE_DISCONNECT_PASSWORD")]
     disconnect_password: Option<String>,
 
     /// Disconnect server url
@@ -115,7 +115,17 @@ pub struct ParsedDisconnect {
     pub server_url: String,
 }
 
-impl TryFrom<DisconnectArgs> for Option<ParsedDisconnect> {
+/// What the disconnect flags and the `QOBINE_DISCONNECT_PASSWORD` variable asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisconnectOverrides {
+    /// Set when all three flags were given; it replaces the config file for this run.
+    pub parsed: Option<ParsedDisconnect>,
+    /// The password given by flag or variable, used instead of the stored one when the config
+    /// file selects Disconnect.
+    pub password: Option<String>,
+}
+
+impl TryFrom<DisconnectArgs> for DisconnectOverrides {
     type Error = &'static str;
 
     fn try_from(args: DisconnectArgs) -> Result<Self, Self::Error> {
@@ -124,13 +134,21 @@ impl TryFrom<DisconnectArgs> for Option<ParsedDisconnect> {
             args.disconnect_password,
             args.disconnect_server_url,
         ) {
-            (None, None, None) => Ok(None),
+            (None, None, None) => Ok(Self::default()),
 
-            (Some(device_name), Some(password), Some(server_url)) => Ok(Some(ParsedDisconnect {
-                device_name,
-                password,
-                server_url,
-            })),
+            (None, Some(password), None) => Ok(Self {
+                parsed: None,
+                password: Some(password),
+            }),
+
+            (Some(device_name), Some(password), Some(server_url)) => Ok(Self {
+                parsed: Some(ParsedDisconnect {
+                    device_name,
+                    password: password.clone(),
+                    server_url,
+                }),
+                password: Some(password),
+            }),
 
             _ => Err(
                 "disconnect-device-name, disconnect-password and disconnect-server-url must all be provided",
@@ -140,10 +158,10 @@ impl TryFrom<DisconnectArgs> for Option<ParsedDisconnect> {
 }
 
 #[must_use]
-pub fn parse_disconnect_args(args: DisconnectArgs) -> Option<ParsedDisconnect> {
-    Option::<ParsedDisconnect>::try_from(args).unwrap_or_else(|msg| {
+pub fn parse_disconnect_args(args: DisconnectArgs) -> DisconnectOverrides {
+    DisconnectOverrides::try_from(args).unwrap_or_else(|msg| {
         eprintln!("{msg}");
-        None
+        DisconnectOverrides::default()
     })
 }
 
@@ -154,12 +172,6 @@ pub enum SharedCommands {
 
     /// Logout from Qobuz
     Logout,
-
-    /// Persistently set the maximum audio quality
-    SetMaxAudioQuality {
-        #[clap(value_enum)]
-        quality: AudioQuality,
-    },
 }
 
 pub async fn handle_shared_commands(
@@ -183,12 +195,6 @@ pub async fn handle_shared_commands(
         SharedCommands::Logout => {
             database.clear_user_auth_token().await?;
             println!("Logout successful!");
-            Ok(())
-        }
-        SharedCommands::SetMaxAudioQuality { quality } => {
-            database.set_max_audio_quality(quality).await?;
-
-            println!("Max audio quality saved.");
             Ok(())
         }
     }
@@ -306,7 +312,7 @@ pub async fn create_player(
     output_device_id: Option<String>,
 ) -> AppResult<Player> {
     let tracklist = database.get_tracklist().await.unwrap_or_default();
-    let configuration = database.get_configuration().await?;
+    let volume = database.get_volume().await?;
 
     let state_change_delay = state_change_delay_ms.map(Duration::from_millis);
     let sample_rate_change_delay = sample_rate_change_delay_ms.map(Duration::from_millis);
@@ -314,7 +320,7 @@ pub async fn create_player(
     let player = Player::new(
         tracklist,
         client,
-        configuration.volume,
+        volume,
         config.auto_play,
         broadcast,
         &config.cache_directory,
@@ -362,11 +368,11 @@ pub struct SharedPlaybackDevice {
     pub is_self: bool,
 }
 
-/// Loads the configuration file; when it does not exist it is generated from the values still
-/// stored in the database, which is the temporary export half of the migration.
+/// Loads the configuration file; when it does not exist the defaults are written to it
+/// (settings of an older database were already moved there when the database was opened).
 ///
 /// Every warning is logged here once, so headless binaries need nothing more.
-pub async fn load_config(database: &Database) -> StartupConfig {
+pub fn load_config() -> StartupConfig {
     let Some(path) = config_path() else {
         let warning = "Unable to find the home directory, using default settings".to_string();
 
@@ -382,20 +388,10 @@ pub async fn load_config(database: &Database) -> StartupConfig {
 
     let loaded = LoadedConfig::load(&path);
     let mut warnings: Vec<String> = loaded.warnings.iter().map(ToString::to_string).collect();
-    let mut config = loaded.config;
     let mut state = loaded.state;
 
     if state == ConfigFileState::Missing {
-        config = match database.get_configuration().await {
-            Ok(configuration) => config_from_database(&configuration),
-            Err(err) => {
-                warnings.push(format!("Unable to read the stored settings: {err}"));
-
-                Config::default()
-            }
-        };
-
-        match write_default(&path, &config) {
+        match write_default(&path, &loaded.config) {
             Ok(()) => state = ConfigFileState::Loaded,
             Err(err) => warnings.push(err.to_string()),
         }
@@ -406,7 +402,7 @@ pub async fn load_config(database: &Database) -> StartupConfig {
     }
 
     StartupConfig {
-        config,
+        config: loaded.config,
         path: Some(path),
         state,
         warnings,
@@ -567,40 +563,6 @@ pub fn save_settings(path: Option<&Path>, settings: &[Setting]) -> Option<String
     Some(warning)
 }
 
-/// The settings the database still holds, as a config; the temporary source for the first
-/// generated file.
-fn config_from_database(configuration: &Configuration) -> Config {
-    let defaults = Config::default();
-
-    let mode = if configuration.enable_connect {
-        SharedPlaybackMode::Connect
-    } else if configuration.enable_disconnect {
-        SharedPlaybackMode::Disconnect
-    } else {
-        SharedPlaybackMode::None
-    };
-
-    Config {
-        max_audio_quality: configuration.max_audio_quality,
-        use_file_based_streaming: configuration.use_file_based_streaming,
-        cache_directory: configuration.cache_directory.clone(),
-        cache_ttl_hours: configuration.cache_ttl_hours,
-        auto_play: configuration.auto_play,
-        shared_playback: SharedPlayback {
-            mode,
-            device_name: configuration
-                .device_name
-                .clone()
-                .unwrap_or(defaults.shared_playback.device_name),
-            disconnect_server_url: configuration
-                .disconnect_server_url
-                .clone()
-                .filter(|url| !url.is_empty()),
-        },
-        ..defaults
-    }
-}
-
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {
@@ -613,6 +575,18 @@ mod tests {
             max_audio_quality: None,
             output_device_id: None,
             file_based_streaming: false,
+        }
+    }
+
+    fn disconnect_args(
+        device_name: Option<&str>,
+        password: Option<&str>,
+        server_url: Option<&str>,
+    ) -> DisconnectArgs {
+        DisconnectArgs {
+            disconnect_device_name: device_name.map(str::to_string),
+            disconnect_password: password.map(str::to_string),
+            disconnect_server_url: server_url.map(str::to_string),
         }
     }
 
@@ -776,73 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn database_values_become_live_config_values() {
-        let configuration = Configuration {
-            max_audio_quality: AudioQuality::CD,
-            use_file_based_streaming: true,
-            cache_directory: PathBuf::from("/cache"),
-            cache_ttl_hours: 5,
-            auto_play: true,
-            ..Configuration::default()
-        };
-
-        let config = config_from_database(&configuration);
-
-        assert_eq!(config.max_audio_quality, AudioQuality::CD);
-        assert!(config.use_file_based_streaming);
-        assert_eq!(config.cache_directory, PathBuf::from("/cache"));
-        assert_eq!(config.cache_ttl_hours, 5);
-        assert!(config.auto_play);
-        assert!(!config.play_only_selected_track);
-    }
-
-    #[test]
-    fn database_connect_wins_over_disconnect() {
-        let configuration = Configuration {
-            enable_connect: true,
-            enable_disconnect: true,
-            ..Configuration::default()
-        };
-
-        let config = config_from_database(&configuration);
-
-        assert_eq!(config.shared_playback.mode, SharedPlaybackMode::Connect);
-    }
-
-    #[test]
-    fn database_disconnect_maps_to_disconnect_mode() {
-        let configuration = Configuration {
-            enable_disconnect: true,
-            disconnect_server_url: Some("https://example.org".to_string()),
-            device_name: Some("kitchen".to_string()),
-            ..Configuration::default()
-        };
-
-        let config = config_from_database(&configuration);
-
-        assert_eq!(config.shared_playback.mode, SharedPlaybackMode::Disconnect);
-        assert_eq!(config.shared_playback.device_name, "kitchen");
-        assert_eq!(
-            config.shared_playback.disconnect_server_url.as_deref(),
-            Some("https://example.org")
-        );
-    }
-
-    #[test]
-    fn database_without_shared_playback_maps_to_defaults() {
-        let configuration = Configuration {
-            disconnect_server_url: Some(String::new()),
-            ..Configuration::default()
-        };
-
-        let config = config_from_database(&configuration);
-
-        assert_eq!(config.shared_playback.mode, SharedPlaybackMode::None);
-        assert_eq!(config.shared_playback.device_name, "qobine");
-        assert_eq!(config.shared_playback.disconnect_server_url, None);
-    }
-
-    #[test]
     fn unchanged_settings_give_nothing_to_save() {
         let config = Config::default();
 
@@ -997,6 +904,54 @@ mod tests {
                 Setting::SharedPlaybackMode(SharedPlaybackMode::Connect),
             ]
         );
+    }
+
+    #[test]
+    fn no_disconnect_flags_ask_for_nothing() {
+        let overrides = DisconnectOverrides::try_from(disconnect_args(None, None, None)).unwrap();
+
+        assert_eq!(overrides, DisconnectOverrides::default());
+    }
+
+    #[test]
+    fn all_disconnect_flags_replace_the_config_file() {
+        let args = disconnect_args(Some("kitchen"), Some("secret"), Some("https://example.org"));
+
+        let overrides = DisconnectOverrides::try_from(args).unwrap();
+
+        assert_eq!(
+            overrides.parsed,
+            Some(ParsedDisconnect {
+                device_name: "kitchen".to_string(),
+                password: "secret".to_string(),
+                server_url: "https://example.org".to_string(),
+            })
+        );
+        assert_eq!(overrides.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn a_lone_password_only_replaces_the_stored_password() {
+        let overrides =
+            DisconnectOverrides::try_from(disconnect_args(None, Some("secret"), None)).unwrap();
+
+        assert_eq!(overrides.parsed, None);
+        assert_eq!(overrides.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn other_partial_disconnect_flags_are_rejected() {
+        let partial = [
+            disconnect_args(Some("kitchen"), None, None),
+            disconnect_args(None, None, Some("https://example.org")),
+            disconnect_args(Some("kitchen"), Some("secret"), None),
+            disconnect_args(None, Some("secret"), Some("https://example.org")),
+            disconnect_args(Some("kitchen"), None, Some("https://example.org")),
+        ];
+
+        for args in partial {
+            assert!(DisconnectOverrides::try_from(args).is_err());
+        }
     }
 
     #[test]

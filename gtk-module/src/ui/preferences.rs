@@ -857,14 +857,7 @@ fn shared_playback_group(
             let ui_event_sender = ui_event_sender.clone();
 
             glib::MainContext::default().spawn_local(async move {
-                match database
-                    .set_disconnect_config(
-                        &server_url,
-                        password.as_deref().unwrap_or_default(),
-                        &disconnect_device_name,
-                    )
-                    .await
-                {
+                match database.set_disconnect_password(password.as_deref()).await {
                     Ok(()) => settings.borrow_mut().disconnect_password = password,
                     Err(error) => {
                         tracing::error!("Failed to save the disconnect password: {error}");
