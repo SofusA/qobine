@@ -2,7 +2,6 @@ let date = date now | format date "%Y-%m-%d"
 let cargo_version = $date | str replace -a "-" "."
 let tag = $"v($date)"
 let unreleased = "unreleased.md"
-let release_notes = $"($date).md"
 
 # Ensure unreleased.md exists
 if not ($unreleased | path exists) {
@@ -16,30 +15,36 @@ if ($diff | is-not-empty) {
     error make {msg: "Working copy contains changes."}
 }
 
-# Rename release notes
-mv $unreleased $release_notes
+# Read release notes before clearing the file
+let release_notes = open --raw $unreleased
 
-# Create next release notes file
-"" | save $unreleased
+if ($release_notes | str trim | is-empty) {
+    error make {msg: $"($unreleased) is empty."}
+}
+
+# Clear unreleased.md for the next release
+"" | save --force $unreleased
 
 # Update Cargo version
 open Cargo.toml
 | update workspace.package.version $cargo_version
 | save --force Cargo.toml
 
-# Commit release metadata
+# Commit the release metadata
 jj commit -m $"Release ($tag)"
 
 # Push branch/bookmarks
-jj git push
+jj bookmark set main -r @-
+jj git push --bookmark main
 
-# Tag the commit currently referenced by main
+# Get the commit referenced by main
 let main_commit = jj log -r main --no-graph -T "commit_id" | str trim
 
+# Create and push the tag
 git tag $tag $main_commit
 git push origin $tag
 
 # Create GitHub release
-gh release create $tag --title $tag --notes-file $release_notes
+gh release create $tag --title $tag --notes $release_notes
 
 print $"Created release ($tag)"
