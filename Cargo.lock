@@ -5774,13 +5774,12 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skabelon"
-version = "0.2.3"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb21c3fa47046702d69e5eccfeb6921be6e1f7eb17893c5194be5a214eb38875"
+checksum = "ad3bd0ecabbb56a23a4c34b3ef70c7507e1afc6f244d2c8921109481aac91131"
 dependencies = [
  "glob",
  "pathdiff",
- "serde",
  "serde_json",
 ]
 
