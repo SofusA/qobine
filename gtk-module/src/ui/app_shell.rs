@@ -21,7 +21,7 @@ use crate::ui::discover_page::DiscoverPage;
 use crate::ui::favorite_tracks_page::FavoriteTracksPage;
 use crate::ui::grid_page::FavoriteSort;
 use crate::ui::playlists_page::{PlaylistsPage, new_playlists_page};
-use crate::ui::preferences::build_preferences_menu;
+use crate::ui::preferences::{PreferencesSettings, build_preferences_menu};
 use crate::ui::queue::QueuePage;
 use crate::ui::search_page::SearchPage;
 use crate::ui::{
@@ -62,6 +62,7 @@ impl AppShell {
         on_open_artist: &Rc<dyn Fn(ArtistHeaderInfo)>,
         on_open_playlist: &Rc<dyn Fn(PlaylistHeaderInfo)>,
         ui_event_sender: &UiEventSender,
+        preferences_settings: PreferencesSettings,
     ) -> Self {
         let albums_page = Rc::new(RefCell::new(new_albums_page(on_open_album.clone())));
         let artists_page = Rc::new(RefCell::new(new_artists_page(on_open_artist.clone())));
@@ -298,6 +299,7 @@ impl AppShell {
             exit_sender,
             audio_cache_ttl_sender,
             ui_event_sender,
+            preferences_settings,
         );
 
         sidebar_header.pack_start(&search_button);

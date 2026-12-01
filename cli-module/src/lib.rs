@@ -3,14 +3,18 @@ use player_module::{
     AppResult, AudioQuality,
     client::StreamClient,
     config::{
-        Config, ConfigFileState, LoadedConfig, SharedPlayback, SharedPlaybackMode, config_path,
-        write_default,
+        Config, ConfigFileState, LoadedConfig, Setting, SharedPlayback, SharedPlaybackMode,
+        config_path, save, write_default,
     },
     database::{Configuration, Database},
     notification::NotificationBroadcast,
     player::Player,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::mpsc;
 use tokio_schedule::{Job, every};
 
@@ -258,10 +262,6 @@ pub fn spawn_clean_up_mut(
                 new_ttl = ttl_rx.recv(), if !ttl_rx_closed => {
                     match new_ttl {
                         Some(new_ttl) => {
-                            if let Err(err) =  database.set_cache_ttl_hours(new_ttl).await {
-                                tracing::error!("{err}");
-                            }
-
                             ttl = new_ttl;
                         }
 
@@ -488,6 +488,83 @@ pub fn shared_playback_from_config(
             }
         }
     }
+}
+
+/// The settings that differ between what was last saved and what the user has edited, ready to
+/// be written to the config file.
+///
+/// Session-only settings (`auto_play`, `play_only_selected_track`) are never included, and an
+/// empty Disconnect server URL becomes `DisconnectServerUrl(None)` so the key is removed.
+#[must_use]
+pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
+    let mut settings = Vec::new();
+
+    if edited.max_audio_quality != saved.max_audio_quality {
+        settings.push(Setting::MaxAudioQuality(edited.max_audio_quality));
+    }
+
+    if edited.use_file_based_streaming != saved.use_file_based_streaming {
+        settings.push(Setting::UseFileBasedStreaming(
+            edited.use_file_based_streaming,
+        ));
+    }
+
+    if edited.cache_directory != saved.cache_directory {
+        settings.push(Setting::CacheDirectory(edited.cache_directory.clone()));
+    }
+
+    if edited.cache_ttl_hours != saved.cache_ttl_hours {
+        settings.push(Setting::CacheTtlHours(edited.cache_ttl_hours));
+    }
+
+    if edited.shared_playback.mode != saved.shared_playback.mode {
+        settings.push(Setting::SharedPlaybackMode(edited.shared_playback.mode));
+    }
+
+    if edited.shared_playback.device_name != saved.shared_playback.device_name {
+        settings.push(Setting::DeviceName(
+            edited.shared_playback.device_name.clone(),
+        ));
+    }
+
+    let saved_url = saved
+        .shared_playback
+        .disconnect_server_url
+        .as_deref()
+        .filter(|url| !url.is_empty());
+    let edited_url = edited
+        .shared_playback
+        .disconnect_server_url
+        .as_deref()
+        .filter(|url| !url.is_empty());
+
+    if edited_url != saved_url {
+        settings.push(Setting::DisconnectServerUrl(edited_url.map(str::to_string)));
+    }
+
+    settings
+}
+
+/// Writes the settings to the config file, returning the warning to show when that is not
+/// possible; the caller applies the change for the session either way.
+///
+/// Nothing is touched when there are no settings, so an unchanged save never creates the file.
+#[must_use]
+pub fn save_settings(path: Option<&Path>, settings: &[Setting]) -> Option<String> {
+    if settings.is_empty() {
+        return None;
+    }
+
+    let reason = match path {
+        Some(path) => save(path, settings).err()?.to_string(),
+        None => "unable to find the home directory".to_string(),
+    };
+
+    let warning = format!("Settings apply for this session but could not be saved: {reason}");
+
+    tracing::warn!("{warning}");
+
+    Some(warning)
 }
 
 /// The settings the database still holds, as a config; the temporary source for the first
@@ -763,5 +840,174 @@ mod tests {
         assert_eq!(config.shared_playback.mode, SharedPlaybackMode::None);
         assert_eq!(config.shared_playback.device_name, "qobine");
         assert_eq!(config.shared_playback.disconnect_server_url, None);
+    }
+
+    #[test]
+    fn unchanged_settings_give_nothing_to_save() {
+        let config = Config::default();
+
+        assert_eq!(changed_settings(&config, &config.clone()), Vec::new());
+    }
+
+    #[test]
+    fn a_changed_quality_gives_only_that_setting() {
+        let saved = Config::default();
+        let edited = Config {
+            max_audio_quality: AudioQuality::Mp3,
+            ..saved.clone()
+        };
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::MaxAudioQuality(AudioQuality::Mp3)]
+        );
+    }
+
+    #[test]
+    fn a_changed_file_based_streaming_gives_only_that_setting() {
+        let saved = Config::default();
+        let edited = Config {
+            use_file_based_streaming: !saved.use_file_based_streaming,
+            ..saved.clone()
+        };
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::UseFileBasedStreaming(
+                edited.use_file_based_streaming
+            )]
+        );
+    }
+
+    #[test]
+    fn a_changed_cache_directory_gives_only_that_setting() {
+        let saved = Config::default();
+        let edited = Config {
+            cache_directory: PathBuf::from("~/music-cache"),
+            ..saved.clone()
+        };
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::CacheDirectory(PathBuf::from("~/music-cache"))]
+        );
+    }
+
+    #[test]
+    fn a_changed_ttl_gives_only_that_setting() {
+        let saved = Config::default();
+        let edited = Config {
+            cache_ttl_hours: saved.cache_ttl_hours.saturating_add(1),
+            ..saved.clone()
+        };
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::CacheTtlHours(edited.cache_ttl_hours)]
+        );
+    }
+
+    #[test]
+    fn a_changed_mode_gives_only_that_setting() {
+        let saved = Config::default();
+        let mut edited = saved.clone();
+        edited.shared_playback.mode = SharedPlaybackMode::Connect;
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::SharedPlaybackMode(SharedPlaybackMode::Connect)]
+        );
+    }
+
+    #[test]
+    fn a_changed_device_name_gives_only_that_setting() {
+        let saved = Config::default();
+        let mut edited = saved.clone();
+        edited.shared_playback.device_name = "kitchen".to_string();
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::DeviceName("kitchen".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_new_server_url_gives_only_that_setting() {
+        let saved = Config::default();
+        let mut edited = saved.clone();
+        edited.shared_playback.disconnect_server_url = Some("https://example.org".to_string());
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::DisconnectServerUrl(Some(
+                "https://example.org".to_string()
+            ))]
+        );
+    }
+
+    #[test]
+    fn an_emptied_server_url_removes_the_key() {
+        let saved = disconnect_config(Some("https://example.org"));
+        let mut edited = saved.clone();
+        edited.shared_playback.disconnect_server_url = Some(String::new());
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![Setting::DisconnectServerUrl(None)]
+        );
+    }
+
+    #[test]
+    fn an_empty_server_url_equals_no_server_url() {
+        let saved = Config::default();
+        let mut edited = saved.clone();
+        edited.shared_playback.disconnect_server_url = Some(String::new());
+
+        assert_eq!(changed_settings(&saved, &edited), Vec::new());
+    }
+
+    #[test]
+    fn session_only_changes_are_never_saved() {
+        let saved = Config::default();
+        let edited = Config {
+            auto_play: !saved.auto_play,
+            play_only_selected_track: !saved.play_only_selected_track,
+            ..saved.clone()
+        };
+
+        assert_eq!(changed_settings(&saved, &edited), Vec::new());
+    }
+
+    #[test]
+    fn several_changes_are_all_saved() {
+        let saved = Config::default();
+        let mut edited = Config {
+            max_audio_quality: AudioQuality::Mp3,
+            cache_ttl_hours: saved.cache_ttl_hours.saturating_add(1),
+            auto_play: !saved.auto_play,
+            ..saved.clone()
+        };
+        edited.shared_playback.mode = SharedPlaybackMode::Connect;
+
+        assert_eq!(
+            changed_settings(&saved, &edited),
+            vec![
+                Setting::MaxAudioQuality(AudioQuality::Mp3),
+                Setting::CacheTtlHours(edited.cache_ttl_hours),
+                Setting::SharedPlaybackMode(SharedPlaybackMode::Connect),
+            ]
+        );
+    }
+
+    #[test]
+    fn saving_nothing_needs_no_path() {
+        assert_eq!(save_settings(None, &[]), None);
+    }
+
+    #[test]
+    fn saving_without_a_path_warns_that_the_change_is_session_only() {
+        let warning = save_settings(None, &[Setting::CacheTtlHours(3)]).unwrap();
+
+        assert!(warning.starts_with("Settings apply for this session"));
     }
 }

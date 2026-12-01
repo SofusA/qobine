@@ -59,6 +59,7 @@ pub async fn run() -> AppResult<()> {
     let mut startup = load_config(&database).await;
     apply_cli_overrides(&mut startup.config, &args.shared);
     let config = startup.config;
+    let config_path = startup.path;
     let mut startup_warnings = startup.warnings;
 
     let (exit_sender, exit_receiver) = broadcast::channel(5);
@@ -88,7 +89,7 @@ pub async fn run() -> AppResult<()> {
 
     let disconnect_password = database.get_configuration().await?.disconnect_password;
     let (shared_playback_config, shared_playback_warning) =
-        shared_playback_from_config(&config, disconnect_password);
+        shared_playback_from_config(&config, disconnect_password.clone());
     startup_warnings.extend(shared_playback_warning);
 
     let (shared_playback_config_tx, shared_playback_config_rx) =
@@ -156,6 +157,9 @@ pub async fn run() -> AppResult<()> {
             shared_devices_rx,
             activate_shared_device_tx,
             shared_playback_config_tx,
+            config,
+            config_path,
+            disconnect_password,
             startup_warnings,
         )
         .await

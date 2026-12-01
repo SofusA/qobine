@@ -346,9 +346,8 @@ impl Player {
         Ok(())
     }
 
-    async fn set_auto_play(&self, enable: bool) -> AppResult<()> {
+    fn set_auto_play(&self, enable: bool) -> AppResult<()> {
         self.auto_play.send(enable)?;
-        self.database.set_auto_play(enable).await?;
         Ok(())
     }
 
@@ -939,7 +938,7 @@ impl Player {
                 self.set_volume(volume).await?;
             }
             ControlCommand::SetAutoPlay { enable } => {
-                self.set_auto_play(enable).await?;
+                self.set_auto_play(enable)?;
             }
             ControlCommand::RemoveIndexFromQueue { index } => {
                 self.remove_index_from_queue(index).await?;
@@ -962,21 +961,16 @@ impl Player {
             }
             ControlCommand::StreamingConfiguration { configuration } => match configuration {
                 StreamingConfiguration::SetMaxAudioQuality { new_quality } => {
-                    self.database.set_max_audio_quality(new_quality).await?;
                     self.client.set_max_audio_quality(new_quality).await;
                 }
                 StreamingConfiguration::SetAudioCacheDirectory { new_directory } => {
                     let new_directory = expand_tilde(&new_directory);
-                    self.database.set_cache_directory(&new_directory).await?;
                     self.downloader.set_audio_cache_dir(new_directory);
                 }
                 StreamingConfiguration::UseFileBasedStreaming {
                     use_file_based_streaming,
                 } => {
                     tracing::info!("Using file based streaming: {use_file_based_streaming}");
-                    self.database
-                        .set_use_file_based_streaming(use_file_based_streaming)
-                        .await?;
                     self.client
                         .use_file_based_streaming(use_file_based_streaming)
                         .await?;

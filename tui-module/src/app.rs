@@ -316,11 +316,8 @@ impl App {
                     self.should_draw = true;
                 }
                 KeyCode::Char('c') => {
-                    let enable_connect = self
-                        .database
-                        .get_configuration()
-                        .await
-                        .is_ok_and(|x| x.enable_disconnect || x.enable_connect);
+                    let enable_connect =
+                        *self.shared_playback_config_sender.borrow() != SharedPlaybackConfig::None;
 
                     if enable_connect || !self.connect_available_devices.borrow().is_empty() {
                         self.state = AppState::ConnectOverlay(0);
@@ -632,6 +629,7 @@ impl App {
                             &self.controls,
                             &self.database,
                             &self.shared_playback_config_sender,
+                            &mut self.notifications,
                         )
                         .await),
                 };
