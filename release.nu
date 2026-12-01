@@ -1,5 +1,5 @@
 let date = date now | format date "%Y-%m-%d"
-let cargo_version = $date | str replace -a "-" "."
+let cargo_version = date now | format date "%Y.%-m.%-d"
 let tag = $"v($date)"
 let unreleased = "unreleased.md"
 
