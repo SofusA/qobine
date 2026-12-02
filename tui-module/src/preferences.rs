@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
-use cli_module::{ParsedDisconnect, SharedPlaybackConfig, changed_settings, save_settings};
+use cli_module::{ParsedDisconnect, SharedPlaybackConfig, save_settings};
 use controls_module::{ExitSender, controls::Controls};
 use crossterm::event::KeyModifiers;
 use player_module::{
     AudioQuality,
-    config::{Config, SharedPlayback, SharedPlaybackMode as ConfigSharedPlaybackMode},
+    config::{
+        Config, SharedPlayback, SharedPlaybackMode as ConfigSharedPlaybackMode, changed_settings,
+    },
     database::Database,
     notification::Notification,
 };

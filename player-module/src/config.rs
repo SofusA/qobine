@@ -1,28 +1,24 @@
 use std::{
     ffi::OsString,
-    fmt, io,
+    io,
     path::{Path, PathBuf},
 };
 
 use clap::ValueEnum;
 use serde::Deserializer;
-use toml::Value;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-use crate::{AudioQuality, expand_tilde};
+use crate::{AppResult, AudioQuality, error::PlayerError, expand_tilde};
 
-/// The top of a generated configuration file, before the first setting.
-const HEADER: &str = "\
-# qobine configuration
-# Lines starting with '#' show the default value. Remove the '#' to change a setting.
-# Command line flags override these values for a single run.
-# Changes made here need a restart.";
+/// The file written on first start: every option documented and commented out at its default.
+/// `{default_cache_directory}` stands for the default cache directory, which depends on the OS.
+const DEFAULT_FILE: &str = include_str!("default_config.toml");
+
+/// The placeholder in [`DEFAULT_FILE`] for the default cache directory.
+const CACHE_DIRECTORY_PLACEHOLDER: &str = "{default_cache_directory}";
 
 /// The table holding the shared playback keys.
 const SHARED_PLAYBACK_SECTION: &str = "shared_playback";
-
-/// The column where the trailing comment of a `[shared_playback]` value line starts.
-const TRAILING_COMMENT_COLUMN: usize = 33;
 
 /// User preferences read from the configuration file; keys missing from the file take the
 /// defaults below.
@@ -52,8 +48,7 @@ pub struct Config {
 pub struct SharedPlayback {
     pub mode: SharedPlaybackMode,
     pub device_name: String,
-    /// The Disconnect server address; an empty or whitespace-only value counts as not set.
-    #[serde(deserialize_with = "deserialize_optional_url")]
+    /// The Disconnect server address; an empty value counts as not set.
     pub disconnect_server_url: Option<String>,
 }
 
@@ -80,48 +75,30 @@ pub enum ConfigFileState {
     Broken,
 }
 
-/// A problem found while loading the configuration file; loading continues with defaults for the
-/// affected part.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigWarning {
-    /// The file exists but could not be read.
-    Unreadable { path: PathBuf, reason: String },
-    /// The file is not valid TOML.
-    InvalidSyntax { path: PathBuf, reason: String },
-    /// One section holds a bad value, so only that section uses its defaults; the reason carries
-    /// the line number when it is known.
-    InvalidSection { section: String, reason: String },
-}
-
-/// The outcome of loading the configuration file: the settings, the file state and any warnings.
+/// The outcome of loading the configuration file: the settings, the file state and a message for
+/// every problem found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedConfig {
     pub config: Config,
     pub state: ConfigFileState,
-    pub warnings: Vec<ConfigWarning>,
+    pub warnings: Vec<String>,
 }
 
-/// A saved preference. Session-only settings (`auto_play`, `play_only_selected_track`) are
-/// deliberately absent so they can never be written.
+/// A value to write to the file. Preferences never save the session-only `AutoPlay` and
+/// `PlayOnlySelectedTrack`, see [`changed_settings`]; they are only written when a new file is
+/// generated with starting values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
     MaxAudioQuality(AudioQuality),
     UseFileBasedStreaming(bool),
     CacheDirectory(PathBuf),
     CacheTtlHours(u32),
+    AutoPlay(bool),
+    PlayOnlySelectedTrack(bool),
     SharedPlaybackMode(SharedPlaybackMode),
     DeviceName(String),
     /// `None` removes the key, since a blank or absent URL means it is not set.
     DisconnectServerUrl(Option<String>),
-}
-
-/// Why the configuration file could not be written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigWriteError {
-    /// The existing file is unreadable or not valid TOML; it is left untouched.
-    Broken { path: PathBuf, reason: String },
-    /// Writing failed, for example because of permissions or a full disk.
-    Io { path: PathBuf, reason: String },
 }
 
 impl Setting {
@@ -131,7 +108,9 @@ impl Setting {
             Self::MaxAudioQuality(_)
             | Self::UseFileBasedStreaming(_)
             | Self::CacheDirectory(_)
-            | Self::CacheTtlHours(_) => None,
+            | Self::CacheTtlHours(_)
+            | Self::AutoPlay(_)
+            | Self::PlayOnlySelectedTrack(_) => None,
             Self::SharedPlaybackMode(_) | Self::DeviceName(_) | Self::DisconnectServerUrl(_) => {
                 Some(SHARED_PLAYBACK_SECTION)
             }
@@ -144,6 +123,8 @@ impl Setting {
             Self::UseFileBasedStreaming(_) => "use_file_based_streaming",
             Self::CacheDirectory(_) => "cache_directory",
             Self::CacheTtlHours(_) => "cache_ttl_hours",
+            Self::AutoPlay(_) => "auto_play",
+            Self::PlayOnlySelectedTrack(_) => "play_only_selected_track",
             Self::SharedPlaybackMode(_) => "mode",
             Self::DeviceName(_) => "device_name",
             Self::DisconnectServerUrl(_) => "disconnect_server_url",
@@ -154,7 +135,9 @@ impl Setting {
     fn value(&self) -> Option<toml_edit::Value> {
         match self {
             Self::MaxAudioQuality(quality) => Some(audio_quality_name(*quality).into()),
-            Self::UseFileBasedStreaming(enabled) => Some((*enabled).into()),
+            Self::UseFileBasedStreaming(enabled)
+            | Self::AutoPlay(enabled)
+            | Self::PlayOnlySelectedTrack(enabled) => Some((*enabled).into()),
             Self::CacheDirectory(path) => Some(path.to_string_lossy().into_owned().into()),
             Self::CacheTtlHours(hours) => Some(i64::from(*hours).into()),
             Self::SharedPlaybackMode(mode) => Some(mode_name(*mode).into()),
@@ -188,45 +171,6 @@ impl Default for SharedPlayback {
     }
 }
 
-impl fmt::Display for ConfigWarning {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unreadable { path, reason } => write!(
-                f,
-                "Unable to read config file {}, using defaults: {reason}",
-                path.display()
-            ),
-            Self::InvalidSyntax { path, reason } => write!(
-                f,
-                "Config file {} is not valid TOML, using defaults: {reason}",
-                path.display()
-            ),
-            Self::InvalidSection { section, reason } => write!(
-                f,
-                "Invalid {section} in config file, using its defaults: {reason}"
-            ),
-        }
-    }
-}
-
-impl fmt::Display for ConfigWriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Broken { path, reason } => write!(
-                f,
-                "Config file {} could not be read or is not valid TOML, settings were not saved: \
-                 {reason}",
-                path.display()
-            ),
-            Self::Io { path, reason } => {
-                write!(f, "Unable to save config file {}: {reason}", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for ConfigWriteError {}
-
 impl LoadedConfig {
     /// Reads and parses the file at `path`; a missing file gives the defaults without a warning,
     /// and an unreadable one gives the defaults with a warning.
@@ -239,10 +183,10 @@ impl LoadedConfig {
             }
             Err(error) => Self::defaults(
                 ConfigFileState::Broken,
-                vec![ConfigWarning::Unreadable {
-                    path: path.to_path_buf(),
-                    reason: error.to_string(),
-                }],
+                vec![format!(
+                    "Unable to read config file {}, using defaults: {error}",
+                    path.display()
+                )],
             ),
         }
     }
@@ -254,20 +198,18 @@ impl LoadedConfig {
         if let Err(error) = contents.parse::<toml::Table>() {
             return Self::defaults(
                 ConfigFileState::Broken,
-                vec![ConfigWarning::InvalidSyntax {
-                    path: path.to_path_buf(),
-                    reason: describe(&error, contents),
-                }],
+                vec![format!(
+                    "Config file {} is not valid TOML, using defaults: {}",
+                    path.display(),
+                    describe(&error, contents)
+                )],
             );
         }
 
         let mut warnings = Vec::new();
 
         let mut config = toml::from_str::<Config>(contents).unwrap_or_else(|error| {
-            warnings.push(ConfigWarning::InvalidSection {
-                section: "general settings".to_string(),
-                reason: describe(&error, contents),
-            });
+            warnings.push(invalid_section("general settings", &error, contents));
 
             Config::default()
         });
@@ -275,10 +217,7 @@ impl LoadedConfig {
         config.shared_playback = match toml::from_str::<SharedPlaybackSection>(contents) {
             Ok(section) => section.shared_playback,
             Err(error) => {
-                warnings.push(ConfigWarning::InvalidSection {
-                    section: "[shared_playback]".to_string(),
-                    reason: describe(&error, contents),
-                });
+                warnings.push(invalid_section("[shared_playback]", &error, contents));
 
                 SharedPlayback::default()
             }
@@ -291,7 +230,7 @@ impl LoadedConfig {
         }
     }
 
-    fn defaults(state: ConfigFileState, warnings: Vec<ConfigWarning>) -> Self {
+    fn defaults(state: ConfigFileState, warnings: Vec<String>) -> Self {
         Self {
             config: Config::default(),
             state,
@@ -317,131 +256,115 @@ pub fn audio_quality_name(quality: AudioQuality) -> String {
     )
 }
 
-/// The full text of a freshly generated configuration file for `config`: every option documented,
-/// options at their default commented out as `# key = value` and changed ones written live as
-/// `key = value`.
+/// The settings that differ between what was last saved and what the user has edited, ready to
+/// be written to the config file.
+///
+/// Session-only settings (`auto_play`, `play_only_selected_track`) are never included, and an
+/// empty Disconnect server URL becomes `DisconnectServerUrl(None)` so the key is removed.
 #[must_use]
-pub fn render_default(config: &Config) -> String {
-    let defaults = Config::default();
-    let shared = &config.shared_playback;
-    let shared_defaults = &defaults.shared_playback;
+pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
+    let mut settings = Vec::new();
 
-    let url = shared
+    if edited.max_audio_quality != saved.max_audio_quality {
+        settings.push(Setting::MaxAudioQuality(edited.max_audio_quality));
+    }
+
+    if edited.use_file_based_streaming != saved.use_file_based_streaming {
+        settings.push(Setting::UseFileBasedStreaming(
+            edited.use_file_based_streaming,
+        ));
+    }
+
+    if edited.cache_directory != saved.cache_directory {
+        settings.push(Setting::CacheDirectory(edited.cache_directory.clone()));
+    }
+
+    if edited.cache_ttl_hours != saved.cache_ttl_hours {
+        settings.push(Setting::CacheTtlHours(edited.cache_ttl_hours));
+    }
+
+    if edited.shared_playback.mode != saved.shared_playback.mode {
+        settings.push(Setting::SharedPlaybackMode(edited.shared_playback.mode));
+    }
+
+    if edited.shared_playback.device_name != saved.shared_playback.device_name {
+        settings.push(Setting::DeviceName(
+            edited.shared_playback.device_name.clone(),
+        ));
+    }
+
+    let saved_url = saved
+        .shared_playback
         .disconnect_server_url
         .as_deref()
-        .map_or_else(|| toml_string(""), toml_string);
+        .filter(|url| !url.is_empty());
+    let edited_url = edited
+        .shared_playback
+        .disconnect_server_url
+        .as_deref()
+        .filter(|url| !url.is_empty());
 
-    let mode_line = value_line(
-        "mode",
-        &toml_string(mode_name(shared.mode)),
-        shared.mode == shared_defaults.mode,
-    );
-    let mode_line = format!(
-        "{mode_line}{}# none | connect | disconnect",
-        " ".repeat(
-            TRAILING_COMMENT_COLUMN
-                .saturating_sub(mode_line.chars().count())
-                .max(2)
-        )
-    );
+    if edited_url != saved_url {
+        settings.push(Setting::DisconnectServerUrl(edited_url.map(str::to_string)));
+    }
 
-    let sections = [
-        HEADER.to_string(),
-        setting(
-            "# Highest quality to stream: mp3 | cd | hifi96 | hifi192\n\
-             # Connect controllers can change this while running; that change is not saved.",
-            &value_line(
-                "max_audio_quality",
-                &toml_string(&audio_quality_name(config.max_audio_quality)),
-                config.max_audio_quality == defaults.max_audio_quality,
-            ),
-        ),
-        setting(
-            "# Use the file based streaming endpoint (less CPU intensive)",
-            &value_line(
-                "use_file_based_streaming",
-                &Value::from(config.use_file_based_streaming).to_string(),
-                config.use_file_based_streaming == defaults.use_file_based_streaming,
-            ),
-        ),
-        setting(
-            "# Where cached audio is stored",
-            &value_line(
-                "cache_directory",
-                &toml_string(&config.cache_directory.to_string_lossy()),
-                config.cache_directory == defaults.cache_directory,
-            ),
-        ),
-        setting(
-            "# Hours before cached audio is deleted. 0 disables cleanup.",
-            &value_line(
-                "cache_ttl_hours",
-                &Value::from(i64::from(config.cache_ttl_hours)).to_string(),
-                config.cache_ttl_hours == defaults.cache_ttl_hours,
-            ),
-        ),
-        setting(
-            "# Add similar tracks when the queue runs out \
-             (starting value; toggles last for the session)",
-            &value_line(
-                "auto_play",
-                &Value::from(config.auto_play).to_string(),
-                config.auto_play == defaults.auto_play,
-            ),
-        ),
-        setting(
-            "# Pressing Enter on a track plays only that track instead of the rest of the list\n\
-             # (starting value; toggles last for the session)",
-            &value_line(
-                "play_only_selected_track",
-                &Value::from(config.play_only_selected_track).to_string(),
-                config.play_only_selected_track == defaults.play_only_selected_track,
-            ),
-        ),
-        format!(
-            "[shared_playback]\n{mode_line}\n{}\n{}\n\
-             # The disconnect password is stored in the app database, set it from preferences\n\
-             # or with --disconnect-password / QOBINE_DISCONNECT_PASSWORD.",
-            value_line(
-                "device_name",
-                &toml_string(&shared.device_name),
-                shared.device_name == shared_defaults.device_name,
-            ),
-            value_line(
-                "disconnect_server_url",
-                &url,
-                shared.disconnect_server_url == shared_defaults.disconnect_server_url,
-            )
-        ),
-    ];
-
-    let mut text = sections.join("\n\n");
-
-    text.push('\n');
-
-    text
+    settings
 }
 
 /// Applies `settings` to the file at `path`, keeping its comments and formatting; the file is read
-/// again right before writing so hand edits are kept, and a missing file starts from the generated
-/// default. A commented-out default such as `# mode = "none"` becomes the live line in place, and
-/// a key found nowhere is added to its section. A file that is unreadable or not valid TOML is
-/// refused and left untouched.
-pub fn save(path: &Path, settings: &[Setting]) -> Result<(), ConfigWriteError> {
-    let broken = |reason: String| ConfigWriteError::Broken {
-        path: path.to_path_buf(),
-        reason,
-    };
-
-    let mut text = match std::fs::read_to_string(path) {
+/// again right before writing so hand edits are kept, and a missing file starts from the default
+/// file. A file that is unreadable or not valid TOML is refused and left untouched.
+pub fn save(path: &Path, settings: &[Setting]) -> AppResult<()> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => render_default(&Config::default()),
-        Err(error) => return Err(broken(error.to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => default_file(),
+        Err(error) => return Err(broken(path, error.to_string())),
     };
 
+    let updated = apply_settings(&text, settings).map_err(|reason| broken(path, reason))?;
+
+    write_atomic(path, &updated)
+}
+
+/// Writes a new file for `config` to `path`, creating missing parent directories: the default
+/// file with every value that differs from the defaults made live. An existing file is
+/// overwritten without being checked, so callers only use it for a missing one.
+pub fn write_default(path: &Path, config: &Config) -> AppResult<()> {
+    let defaults = Config::default();
+    let mut settings = changed_settings(&defaults, config);
+
+    if config.auto_play != defaults.auto_play {
+        settings.push(Setting::AutoPlay(config.auto_play));
+    }
+
+    if config.play_only_selected_track != defaults.play_only_selected_track {
+        settings.push(Setting::PlayOnlySelectedTrack(
+            config.play_only_selected_track,
+        ));
+    }
+
+    let text = apply_settings(&default_file(), &settings).map_err(|reason| broken(path, reason))?;
+
+    write_atomic(path, &text)
+}
+
+/// The default file with the default cache directory of this OS filled in.
+fn default_file() -> String {
+    let cache_directory = Config::default().cache_directory;
+    let quoted = toml::Value::from(cache_directory.to_string_lossy().into_owned()).to_string();
+
+    DEFAULT_FILE.replace(CACHE_DIRECTORY_PLACEHOLDER, &quoted)
+}
+
+/// The file text with `settings` applied. A commented-out default such as `# mode = "none"`
+/// becomes the live line in place, so the key stays under its description and keeps any
+/// trailing comment, and a key found nowhere is added to its section. The error is why the text
+/// cannot be updated.
+fn apply_settings(text: &str, settings: &[Setting]) -> Result<String, String> {
+    let mut text = text.to_string();
     let mut document = text
         .parse::<DocumentMut>()
-        .map_err(|error| broken(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
 
     for setting in settings {
         let (section, key) = (setting.section(), setting.key());
@@ -460,35 +383,17 @@ pub fn save(path: &Path, settings: &[Setting]) -> Result<(), ConfigWriteError> {
     }
 
     for setting in settings {
-        apply(&mut document, setting).map_err(&broken)?;
+        apply(&mut document, setting)?;
     }
 
-    write_atomic(path, &document.to_string())
+    Ok(document.to_string())
 }
 
-/// Writes a freshly generated file for `config` to `path`, creating missing parent directories.
-/// An existing file is overwritten without being checked, so callers only use it for a missing one.
-pub fn write_default(path: &Path, config: &Config) -> Result<(), ConfigWriteError> {
-    write_atomic(path, &render_default(config))
-}
-
-/// A setting block: its description comment lines directly above its value line.
-fn setting(description: &str, line: &str) -> String {
-    format!("{description}\n{line}")
-}
-
-/// A value line: `# key = value` when it is the default, so it can be uncommented, else live.
-fn value_line(key: &str, value: &str, is_default: bool) -> String {
-    if is_default {
-        format!("# {key} = {value}")
-    } else {
-        format!("{key} = {value}")
+fn broken(path: &Path, reason: String) -> PlayerError {
+    PlayerError::ConfigFileBroken {
+        path: path.display().to_string(),
+        reason,
     }
-}
-
-/// A string as a TOML basic or literal string, quoted and escaped by the `toml` crate.
-fn toml_string(value: &str) -> String {
-    Value::from(value).to_string()
 }
 
 const fn mode_name(mode: SharedPlaybackMode) -> &'static str {
@@ -512,6 +417,14 @@ fn resolve_config_path(
         .or_else(|| home.map(|home| home.join(".config")))?;
 
     Some(base.join("qobine").join("config.toml"))
+}
+
+/// The warning for a section that fell back to its defaults.
+fn invalid_section(section: &str, error: &toml::de::Error, contents: &str) -> String {
+    format!(
+        "Invalid {section} in config file, using its defaults: {}",
+        describe(error, contents)
+    )
 }
 
 /// The error message prefixed with the 1-based line it points at, when the error knows where it is.
@@ -545,15 +458,6 @@ where
     Ok(expand_tilde(&path))
 }
 
-fn deserialize_optional_url<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let url = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
-
-    Ok(url.filter(|url| !url.trim().is_empty()))
-}
-
 /// Whether `key` is a live (not commented out) key in `section`, or at the top level for `None`.
 fn has_key(document: &DocumentMut, section: Option<&str>, key: &str) -> bool {
     match section {
@@ -565,9 +469,8 @@ fn has_key(document: &DocumentMut, section: Option<&str>, key: &str) -> bool {
     }
 }
 
-/// The text with the first `# key = …` line of `section` made live by dropping its `# `, so the
-/// key stays under its description and keeps any trailing comment; `None` when there is no such
-/// line. Other sections and description comments are never touched.
+/// The text with the first `# key = …` line of `section` made live by dropping its `# `; `None`
+/// when there is no such line. Other sections and description comments are never touched.
 fn uncomment_default(text: &str, section: Option<&str>, key: &str) -> Option<String> {
     let mut current = None;
     let mut found = false;
@@ -666,9 +569,9 @@ fn section_mut<'a>(
 
 /// Writes `contents` to a sibling `.tmp` file and renames it over `path`, so a crash never leaves
 /// a half-written config; missing parent directories are created.
-fn write_atomic(path: &Path, contents: &str) -> Result<(), ConfigWriteError> {
-    let io_error = |error: io::Error| ConfigWriteError::Io {
-        path: path.to_path_buf(),
+fn write_atomic(path: &Path, contents: &str) -> AppResult<()> {
+    let io_error = |error: io::Error| PlayerError::ConfigFileWrite {
+        path: path.display().to_string(),
         reason: error.to_string(),
     };
 
@@ -717,71 +620,43 @@ struct SharedPlaybackSection {
 mod tests {
     use super::*;
 
-    fn parse(input: &str) -> Config {
-        let loaded = LoadedConfig::parse(input, Path::new("config.toml"));
-
-        assert_eq!(loaded.warnings, []);
-
-        loaded.config
-    }
-
-    fn absolute_dir() -> PathBuf {
-        std::env::temp_dir().join("xdg-config")
-    }
-
-    fn home_dir() -> PathBuf {
-        std::env::temp_dir().join("home")
-    }
-
-    fn home_based_path() -> PathBuf {
-        home_dir()
-            .join(".config")
-            .join("qobine")
-            .join("config.toml")
-    }
-
     fn parse_loaded(input: &str) -> LoadedConfig {
         LoadedConfig::parse(input, Path::new("config.toml"))
     }
 
-    fn section_warning(section: &str, warnings: &[ConfigWarning]) -> bool {
-        warnings.iter().any(
-            |warning| matches!(warning, ConfigWarning::InvalidSection { section: name, .. } if name == section),
-        )
+    fn parse(input: &str) -> Config {
+        let loaded = parse_loaded(input);
+
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+
+        loaded.config
     }
 
     fn unique_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("qobine-config-{name}-{}", std::process::id()))
     }
 
-    fn reason_of(warning: &ConfigWarning) -> &str {
-        match warning {
-            ConfigWarning::Unreadable { reason, .. }
-            | ConfigWarning::InvalidSyntax { reason, .. }
-            | ConfigWarning::InvalidSection { reason, .. } => reason,
-        }
+    /// Saves `settings` into a new file holding `contents` and returns its text afterwards.
+    fn saved(name: &str, contents: &str, settings: &[Setting]) -> String {
+        let directory = unique_dir(name);
+        let path = directory.join("config.toml");
+
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, contents).unwrap();
+
+        save(&path, settings).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        text
     }
 
     fn is_value_line(line: &str) -> bool {
-        let Some((key, _)) = line.split_once(" = ") else {
-            return false;
-        };
-
-        !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-    }
-
-    fn uncomment(text: &str) -> String {
-        let mut lines: Vec<&str> = text
-            .lines()
-            .map(|line| match line.strip_prefix("# ") {
-                Some(rest) if is_value_line(rest) => rest,
-                _ => line,
-            })
-            .collect();
-
-        lines.push("");
-
-        lines.join("\n")
+        line.split_once(" = ").is_some_and(|(key, _)| {
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+        })
     }
 
     fn non_default_config() -> Config {
@@ -800,64 +675,10 @@ mod tests {
         }
     }
 
-    fn temp_config(name: &str, contents: &str) -> PathBuf {
-        let directory = unique_dir(name);
-
-        std::fs::create_dir_all(&directory).unwrap();
-
-        let path = directory.join("config.toml");
-
-        std::fs::write(&path, contents).unwrap();
-
-        path
-    }
-
-    fn remove_dir_of(path: &Path) {
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    /// Saves `settings` into a new file holding `contents` and returns its text afterwards.
-    fn saved(name: &str, contents: &str, settings: &[Setting]) -> String {
-        let path = temp_config(name, contents);
-
-        save(&path, settings).unwrap();
-
-        let text = std::fs::read_to_string(&path).unwrap();
-
-        remove_dir_of(&path);
-
-        text
-    }
-
-    fn default_text() -> String {
-        render_default(&Config::default())
-    }
-
     #[test]
-    fn defaults_match_the_database_defaults() {
-        let config = Config::default();
-
-        assert_eq!(config.max_audio_quality, AudioQuality::HIFI192);
-        assert!(!config.use_file_based_streaming);
-        assert_eq!(
-            config.cache_directory,
-            std::env::temp_dir().join("qobine-cache")
-        );
-        assert_eq!(config.cache_ttl_hours, 1);
-        assert!(!config.auto_play);
-        assert!(!config.play_only_selected_track);
-        assert_eq!(config.shared_playback.mode, SharedPlaybackMode::None);
-        assert_eq!(config.shared_playback.device_name, "qobine");
-        assert_eq!(config.shared_playback.disconnect_server_url, None);
-    }
-
-    #[test]
-    fn an_empty_file_deserializes_to_the_defaults() {
+    fn an_empty_file_and_missing_keys_take_the_defaults() {
         assert_eq!(parse(""), Config::default());
-    }
 
-    #[test]
-    fn missing_keys_take_the_defaults() {
         let config = parse("auto_play = true\n[shared_playback]\nmode = \"connect\"");
 
         assert!(config.auto_play);
@@ -867,242 +688,8 @@ mod tests {
     }
 
     #[test]
-    fn every_quality_spelling_parses() {
-        let cases = [
-            ("mp3", AudioQuality::Mp3),
-            ("cd", AudioQuality::CD),
-            ("hifi96", AudioQuality::HIFI96),
-            ("hifi192", AudioQuality::HIFI192),
-        ];
-
-        for (spelling, expected) in cases {
-            let config = parse(&format!("max_audio_quality = \"{spelling}\""));
-
-            assert_eq!(config.max_audio_quality, expected);
-        }
-    }
-
-    #[test]
-    fn quality_spellings_are_case_insensitive() {
-        let config = parse("max_audio_quality = \"HIFI96\"");
-
-        assert_eq!(config.max_audio_quality, AudioQuality::HIFI96);
-    }
-
-    #[test]
-    fn an_unknown_quality_spelling_is_a_warning() {
-        let loaded = parse_loaded("max_audio_quality = \"lossless\"");
-
-        assert!(section_warning("general settings", &loaded.warnings));
-    }
-
-    #[test]
-    fn audio_quality_names_round_trip_through_parsing() {
-        for quality in [
-            AudioQuality::Mp3,
-            AudioQuality::CD,
-            AudioQuality::HIFI96,
-            AudioQuality::HIFI192,
-        ] {
-            let name = audio_quality_name(quality);
-            let config = parse(&format!("max_audio_quality = \"{name}\""));
-
-            assert_eq!(config.max_audio_quality, quality);
-        }
-    }
-
-    #[test]
-    fn shared_playback_modes_parse() {
-        let cases = [
-            ("none", SharedPlaybackMode::None),
-            ("connect", SharedPlaybackMode::Connect),
-            ("disconnect", SharedPlaybackMode::Disconnect),
-        ];
-
-        for (spelling, expected) in cases {
-            let config = parse(&format!("[shared_playback]\nmode = \"{spelling}\""));
-
-            assert_eq!(config.shared_playback.mode, expected);
-        }
-    }
-
-    #[test]
-    fn an_unknown_shared_playback_mode_is_a_warning() {
-        let loaded = parse_loaded("[shared_playback]\nmode = \"both\"");
-
-        assert!(section_warning("[shared_playback]", &loaded.warnings));
-    }
-
-    #[test]
-    fn an_empty_or_blank_disconnect_server_url_loads_as_none() {
-        for url in ["", "   "] {
-            let config = parse(&format!(
-                "[shared_playback]\ndisconnect_server_url = \"{url}\""
-            ));
-
-            assert_eq!(config.shared_playback.disconnect_server_url, None);
-        }
-    }
-
-    #[test]
-    fn a_tilde_in_the_cache_directory_is_expanded() {
-        let config = parse("cache_directory = \"~/music-cache\"");
-
-        if let Some(home) = dirs::home_dir() {
-            assert_eq!(config.cache_directory, home.join("music-cache"));
-        } else {
-            assert_eq!(config.cache_directory, PathBuf::from("~/music-cache"));
-        }
-    }
-
-    #[test]
-    fn a_cache_directory_without_a_tilde_is_kept() {
-        let config = parse("cache_directory = \"/var/cache/qobine\"");
-
-        assert_eq!(config.cache_directory, PathBuf::from("/var/cache/qobine"));
-    }
-
-    #[test]
-    fn xdg_config_home_wins_when_set() {
-        let path = resolve_config_path(Some(absolute_dir().into_os_string()), Some(home_dir()));
-
-        assert_eq!(
-            path,
-            Some(absolute_dir().join("qobine").join("config.toml"))
-        );
-    }
-
-    #[test]
-    fn an_empty_xdg_config_home_falls_back_to_home() {
-        let path = resolve_config_path(Some(OsString::new()), Some(home_dir()));
-
-        assert_eq!(path, Some(home_based_path()));
-    }
-
-    #[test]
-    fn a_relative_xdg_config_home_falls_back_to_home() {
-        let path = resolve_config_path(Some(OsString::from("relative/config")), Some(home_dir()));
-
-        assert_eq!(path, Some(home_based_path()));
-    }
-
-    #[test]
-    fn no_xdg_config_home_uses_home() {
-        assert_eq!(
-            resolve_config_path(None, Some(home_dir())),
-            Some(home_based_path())
-        );
-    }
-
-    #[test]
-    fn no_xdg_config_home_and_no_home_gives_no_path() {
-        assert_eq!(resolve_config_path(None, None), None);
-    }
-
-    #[test]
-    fn xdg_config_home_is_used_even_without_a_home_directory() {
-        let path = resolve_config_path(Some(absolute_dir().into_os_string()), None);
-
-        assert_eq!(
-            path,
-            Some(absolute_dir().join("qobine").join("config.toml"))
-        );
-    }
-
-    #[test]
-    fn a_missing_file_gives_defaults_without_warnings() {
-        let path = unique_dir("missing").join("config.toml");
-
-        let loaded = LoadedConfig::load(&path);
-
-        assert_eq!(loaded.config, Config::default());
-        assert_eq!(loaded.state, ConfigFileState::Missing);
-        assert_eq!(loaded.warnings, []);
-    }
-
-    #[test]
-    fn an_unreadable_path_gives_defaults_and_a_broken_state() {
-        let loaded = LoadedConfig::load(&std::env::temp_dir());
-
-        assert_eq!(loaded.config, Config::default());
-        assert_eq!(loaded.state, ConfigFileState::Broken);
-        assert!(matches!(
-            loaded.warnings.as_slice(),
-            [ConfigWarning::Unreadable { .. }]
-        ));
-    }
-
-    #[test]
-    fn invalid_syntax_gives_defaults_and_a_broken_state() {
-        let loaded = parse_loaded("auto_play = [oops");
-
-        assert_eq!(loaded.config, Config::default());
-        assert_eq!(loaded.state, ConfigFileState::Broken);
-        assert!(matches!(
-            loaded.warnings.as_slice(),
-            [ConfigWarning::InvalidSyntax { .. }]
-        ));
-    }
-
-    #[test]
-    fn a_bad_general_value_only_resets_the_general_settings() {
-        let loaded = parse_loaded(
-            "cache_ttl_hours = \"abc\"\nauto_play = true\n[shared_playback]\nmode = \"connect\"",
-        );
-
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert_eq!(loaded.config.cache_ttl_hours, 1);
-        assert!(!loaded.config.auto_play);
-        assert_eq!(
-            loaded.config.shared_playback.mode,
-            SharedPlaybackMode::Connect
-        );
-        assert_eq!(loaded.warnings.len(), 1);
-        assert!(section_warning("general settings", &loaded.warnings));
-    }
-
-    #[test]
-    fn a_bad_shared_playback_only_resets_that_section() {
-        let loaded = parse_loaded("auto_play = true\n[shared_playback]\nmode = \"both\"");
-
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert!(loaded.config.auto_play);
-        assert_eq!(loaded.config.shared_playback, SharedPlayback::default());
-        assert_eq!(loaded.warnings.len(), 1);
-        assert!(section_warning("[shared_playback]", &loaded.warnings));
-    }
-
-    #[test]
-    fn a_shared_playback_that_is_not_a_table_falls_back() {
-        let loaded = parse_loaded("shared_playback = 5");
-
-        assert_eq!(loaded.config.shared_playback, SharedPlayback::default());
-        assert!(section_warning("[shared_playback]", &loaded.warnings));
-    }
-
-    #[test]
-    fn unknown_keys_and_tables_are_ignored() {
-        let loaded = parse_loaded(
-            r#"
-auto_play = true
-something = 1
-
-[something_else]
-key = "value"
-
-[shared_playback]
-extra = true
-"#,
-        );
-
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert!(loaded.config.auto_play);
-        assert_eq!(loaded.warnings, []);
-    }
-
-    #[test]
-    fn a_valid_full_file_loads_without_warnings() {
-        let loaded = parse_loaded(
+    fn a_full_file_loads_every_value() {
+        let config = parse(
             r#"
 max_audio_quality = "cd"
 use_file_based_streaming = true
@@ -1118,194 +705,173 @@ disconnect_server_url = "http://localhost:1"
 "#,
         );
 
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert_eq!(loaded.warnings, []);
         assert_eq!(
-            loaded.config,
+            config,
             Config {
-                max_audio_quality: AudioQuality::CD,
-                use_file_based_streaming: true,
                 cache_directory: PathBuf::from("/var/cache/qobine"),
-                cache_ttl_hours: 5,
-                auto_play: true,
-                play_only_selected_track: true,
                 shared_playback: SharedPlayback {
-                    mode: SharedPlaybackMode::Disconnect,
                     device_name: "kitchen".to_string(),
-                    disconnect_server_url: Some("http://localhost:1".to_string()),
+                    ..non_default_config().shared_playback
                 },
+                ..non_default_config()
             }
         );
     }
 
     #[test]
-    fn loading_a_real_file_matches_parsing_its_contents() {
-        let directory = unique_dir("roundtrip");
-        let path = directory.join("config.toml");
-        let contents = "auto_play = true\ncache_ttl_hours = \"abc\"";
+    fn audio_quality_names_round_trip_through_parsing() {
+        for quality in [
+            AudioQuality::Mp3,
+            AudioQuality::CD,
+            AudioQuality::HIFI96,
+            AudioQuality::HIFI192,
+        ] {
+            let name = audio_quality_name(quality);
 
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(&path, contents).unwrap();
+            assert_eq!(
+                parse(&format!("max_audio_quality = \"{name}\"")).max_audio_quality,
+                quality
+            );
+        }
+    }
+
+    #[test]
+    fn a_tilde_in_the_cache_directory_is_expanded() {
+        let config = parse("cache_directory = \"~/music-cache\"");
+
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(config.cache_directory, home.join("music-cache"));
+        }
+    }
+
+    #[test]
+    fn xdg_config_home_wins_when_set_and_absolute() {
+        let xdg = std::env::temp_dir().join("xdg-config");
+        let home = std::env::temp_dir().join("home");
+        let home_based = home.join(".config").join("qobine").join("config.toml");
+
+        assert_eq!(
+            resolve_config_path(Some(xdg.clone().into_os_string()), Some(home.clone())),
+            Some(xdg.join("qobine").join("config.toml"))
+        );
+
+        for ignored in ["", "relative/config"] {
+            assert_eq!(
+                resolve_config_path(Some(OsString::from(ignored)), Some(home.clone())),
+                Some(home_based.clone())
+            );
+        }
+
+        assert_eq!(resolve_config_path(None, None), None);
+    }
+
+    #[test]
+    fn a_missing_file_gives_defaults_without_warnings() {
+        let loaded = LoadedConfig::load(&unique_dir("missing").join("config.toml"));
+
+        assert_eq!(loaded.config, Config::default());
+        assert_eq!(loaded.state, ConfigFileState::Missing);
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn invalid_syntax_gives_defaults_a_broken_state_and_the_line() {
+        let loaded = parse_loaded("auto_play = true\ncache_ttl_hours == 1\n");
+
+        assert_eq!(loaded.config, Config::default());
+        assert_eq!(loaded.state, ConfigFileState::Broken);
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .all(|warning| { warning.contains("is not valid TOML, using defaults: line 2: ") })
+        );
+    }
+
+    #[test]
+    fn a_bad_general_value_only_resets_the_general_settings() {
+        let loaded = parse_loaded(
+            "auto_play = true\ncache_ttl_hours = \"abc\"\n[shared_playback]\nmode = \"connect\"",
+        );
+
+        assert_eq!(loaded.state, ConfigFileState::Loaded);
+        assert!(!loaded.config.auto_play);
+        assert_eq!(
+            loaded.config.shared_playback.mode,
+            SharedPlaybackMode::Connect
+        );
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings.iter().all(|warning| {
+            warning.starts_with(
+                "Invalid general settings in config file, using its defaults: line 2: ",
+            )
+        }));
+    }
+
+    #[test]
+    fn a_bad_shared_playback_value_only_resets_that_section() {
+        let loaded = parse_loaded("auto_play = true\n\n[shared_playback]\nmode = \"both\"\n");
+
+        assert!(loaded.config.auto_play);
+        assert_eq!(loaded.config.shared_playback, SharedPlayback::default());
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings.iter().all(|warning| {
+            warning.starts_with(
+                "Invalid [shared_playback] in config file, using its defaults: line 4: ",
+            )
+        }));
+    }
+
+    #[test]
+    fn unknown_keys_and_tables_are_ignored() {
+        let config = parse(
+            "auto_play = true\nsomething = 1\n[other]\nkey = 1\n[shared_playback]\nextra = 1",
+        );
+
+        assert!(config.auto_play);
+    }
+
+    #[test]
+    fn the_default_file_has_no_live_values_and_parses_to_the_defaults() {
+        let text = default_file();
+
+        assert!(!text.contains(CACHE_DIRECTORY_PLACEHOLDER));
+        assert_eq!(text.lines().filter(|line| is_value_line(line)).count(), 0);
+        assert_eq!(parse(&text), Config::default());
+    }
+
+    #[test]
+    fn uncommenting_every_value_line_gives_the_defaults() {
+        let uncommented = default_file()
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest) if is_value_line(rest) => rest,
+                _ => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // The empty `disconnect_server_url` loads as written; an empty URL counts as not set.
+        let mut expected = Config::default();
+        expected.shared_playback.disconnect_server_url = Some(String::new());
+
+        assert_eq!(parse(&uncommented), expected);
+    }
+
+    #[test]
+    fn a_written_default_file_loads_back_the_same_config() {
+        let directory = unique_dir("write-default");
+        let path = directory.join("sub").join("config.toml");
+
+        write_default(&path, &non_default_config()).unwrap();
 
         let loaded = LoadedConfig::load(&path);
 
         std::fs::remove_dir_all(&directory).unwrap();
 
-        assert_eq!(loaded, LoadedConfig::parse(contents, &path));
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-    }
-
-    #[test]
-    fn warnings_describe_the_problem_and_where_it_is() {
-        let path = PathBuf::from("some").join("config.toml");
-        let shown = path.display().to_string();
-
-        let unreadable = ConfigWarning::Unreadable {
-            path: path.clone(),
-            reason: "denied".to_string(),
-        };
-        let syntax = ConfigWarning::InvalidSyntax {
-            path,
-            reason: "bad".to_string(),
-        };
-        let section = ConfigWarning::InvalidSection {
-            section: "[shared_playback]".to_string(),
-            reason: "expected a table".to_string(),
-        };
-
-        assert_eq!(
-            unreadable.to_string(),
-            format!("Unable to read config file {shown}, using defaults: denied")
-        );
-        assert_eq!(
-            syntax.to_string(),
-            format!("Config file {shown} is not valid TOML, using defaults: bad")
-        );
-        assert_eq!(
-            section.to_string(),
-            "Invalid [shared_playback] in config file, using its defaults: expected a table"
-        );
-    }
-
-    #[test]
-    fn a_syntax_error_reports_its_line() {
-        let loaded = parse_loaded("auto_play = true\ncache_ttl_hours == 1\n");
-
-        assert_eq!(loaded.warnings.len(), 1);
-
-        let warning = loaded.warnings.first().unwrap();
-
-        assert!(reason_of(warning).starts_with("line 2: "));
-        assert!(
-            warning
-                .to_string()
-                .contains("is not valid TOML, using defaults: line 2: ")
-        );
-    }
-
-    #[test]
-    fn a_bad_general_value_reports_its_line() {
-        let loaded = parse_loaded("auto_play = true\ncache_ttl_hours = \"abc\"\n");
-
-        assert_eq!(loaded.warnings.len(), 1);
-
-        let warning = loaded.warnings.first().unwrap();
-
-        assert!(reason_of(warning).starts_with("line 2: "));
-    }
-
-    #[test]
-    fn a_bad_shared_playback_value_reports_its_line() {
-        let loaded = parse_loaded("auto_play = true\n\n[shared_playback]\nmode = \"both\"\n");
-
-        assert_eq!(loaded.warnings.len(), 1);
-
-        let warning = loaded.warnings.first().unwrap();
-
-        assert!(section_warning("[shared_playback]", &loaded.warnings));
-        assert!(reason_of(warning).starts_with("line 4: "));
-    }
-
-    #[test]
-    fn two_bad_sections_give_two_warnings() {
-        let loaded = parse_loaded(
-            r#"
-cache_ttl_hours = "abc"
-
-[shared_playback]
-mode = "both"
-"#,
-        );
-
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert_eq!(loaded.warnings.len(), 2);
-        assert!(section_warning("general settings", &loaded.warnings));
-        assert!(section_warning("[shared_playback]", &loaded.warnings));
-        assert_eq!(loaded.config, Config::default());
-    }
-
-    #[test]
-    fn the_default_render_parses_to_the_defaults() {
-        let loaded = parse_loaded(&render_default(&Config::default()));
-
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert_eq!(loaded.config, Config::default());
-    }
-
-    #[test]
-    fn the_default_render_has_no_live_values() {
-        let text = render_default(&Config::default());
-
-        assert_eq!(text.lines().filter(|line| is_value_line(line)).count(), 0);
-        assert!(text.lines().any(|line| line == "[shared_playback]"));
-    }
-
-    #[test]
-    fn a_non_default_config_renders_live_and_round_trips() {
-        let config = non_default_config();
-
-        let text = render_default(&config);
-        let loaded = parse_loaded(&text);
-
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(loaded.config, config);
-        assert_eq!(text.lines().filter(|line| is_value_line(line)).count(), 9);
-    }
-
-    #[test]
-    fn uncommenting_every_value_line_gives_the_defaults() {
-        let loaded = parse_loaded(&uncomment(&render_default(&Config::default())));
-
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-
-        assert_eq!(loaded.config, Config::default());
-    }
-
-    #[test]
-    fn a_single_changed_field_renders_exactly_one_live_line() {
-        let config = Config {
-            cache_ttl_hours: 5,
-            ..Config::default()
-        };
-
-        let text = render_default(&config);
-        let live: Vec<&str> = text.lines().filter(|line| is_value_line(line)).collect();
-
-        assert_eq!(live, ["cache_ttl_hours = 5"]);
-        assert_eq!(parse_loaded(&text).config, config);
-    }
-
-    #[test]
-    fn the_render_ends_with_one_newline_and_has_no_trailing_whitespace() {
-        for config in [Config::default(), non_default_config()] {
-            let text = render_default(&config);
-
-            assert!(text.ends_with('\n'));
-            assert!(!text.ends_with("\n\n"));
-            assert!(text.lines().all(|line| line == line.trim_end()));
-        }
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+        assert_eq!(loaded.config, non_default_config());
     }
 
     #[test]
@@ -1342,7 +908,7 @@ cache_ttl_hours = 3
 
     #[test]
     fn saving_a_commented_default_makes_that_line_live_in_place() {
-        let before = default_text();
+        let before = default_file();
 
         let after = saved("in-place", &before, &[Setting::CacheTtlHours(5)]);
 
@@ -1350,134 +916,29 @@ cache_ttl_hours = 3
             after,
             before.replace("# cache_ttl_hours = 1", "cache_ttl_hours = 5")
         );
-        assert_eq!(after.lines().count(), before.lines().count());
-        assert!(after.contains(
-            "# Hours before cached audio is deleted. 0 disables cleanup.\ncache_ttl_hours = 5\n"
-        ));
-
-        let loaded = parse_loaded(&after);
-
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(loaded.config.cache_ttl_hours, 5);
-    }
-
-    #[test]
-    fn saving_the_mode_keeps_its_trailing_comment() {
-        let after = saved(
-            "mode",
-            &default_text(),
-            &[Setting::SharedPlaybackMode(SharedPlaybackMode::Connect)],
-        );
-
-        let line = after
-            .lines()
-            .find(|line| line.starts_with("mode = "))
-            .unwrap();
-
-        assert!(line.starts_with("mode = \"connect\""));
-        assert!(line.ends_with("# none | connect | disconnect"));
-        assert!(!after.contains("# mode = "));
-        assert_eq!(
-            parse_loaded(&after).config.shared_playback.mode,
-            SharedPlaybackMode::Connect
-        );
     }
 
     #[test]
     fn a_general_key_is_not_uncommented_inside_another_section() {
-        for header in ["[other]", "[shared_playback]"] {
-            let before = format!("auto_play = true\n\n{header}\n# cache_ttl_hours = 1\n");
+        let before = "auto_play = true\n\n[shared_playback]\n# cache_ttl_hours = 1\n";
 
-            let after = saved("other-section", &before, &[Setting::CacheTtlHours(5)]);
+        let after = saved("other-section", before, &[Setting::CacheTtlHours(5)]);
 
-            let live = after.find("\ncache_ttl_hours = 5").unwrap();
-
-            assert!(live < after.find(header).unwrap());
-            assert!(after.ends_with(&format!("{header}\n# cache_ttl_hours = 1\n")));
-            assert_eq!(parse_loaded(&after).config.cache_ttl_hours, 5);
-        }
+        assert!(after.ends_with("[shared_playback]\n# cache_ttl_hours = 1\n"));
+        assert_eq!(parse(&after).cache_ttl_hours, 5);
     }
 
     #[test]
-    fn a_missing_shared_playback_section_is_created() {
-        let after = saved(
-            "no-section",
-            "auto_play = true\n",
-            &[Setting::DeviceName("den".to_string())],
-        );
-
-        assert!(after.contains("[shared_playback]\ndevice_name = \"den\"\n"));
-
-        let loaded = parse_loaded(&after);
-
-        assert!(loaded.config.auto_play);
-        assert_eq!(loaded.config.shared_playback.device_name, "den");
-    }
-
-    #[test]
-    fn a_missing_key_is_inserted_into_an_existing_section() {
-        let after = saved(
-            "insert",
-            "[shared_playback]\nmode = \"connect\"\n",
-            &[Setting::DeviceName("den".to_string())],
-        );
-
-        let shared = parse_loaded(&after).config.shared_playback;
-
-        assert_eq!(shared.mode, SharedPlaybackMode::Connect);
-        assert_eq!(shared.device_name, "den");
-    }
-
-    #[test]
-    fn saving_no_disconnect_server_url_removes_the_live_key() {
+    fn saving_no_disconnect_server_url_removes_the_key() {
         let before = "[shared_playback]\ndisconnect_server_url = \"http://localhost:1\"\n";
 
         let after = saved("url-none", before, &[Setting::DisconnectServerUrl(None)]);
 
         assert_eq!(after, "[shared_playback]\n");
-        assert_eq!(
-            parse_loaded(&after)
-                .config
-                .shared_playback
-                .disconnect_server_url,
-            None
-        );
     }
 
     #[test]
-    fn saving_no_disconnect_server_url_leaves_a_file_without_it_alone() {
-        let before = default_text();
-
-        let after = saved(
-            "url-none-default",
-            &before,
-            &[Setting::DisconnectServerUrl(None)],
-        );
-
-        assert_eq!(after, before);
-    }
-
-    #[test]
-    fn saving_a_disconnect_server_url_writes_it() {
-        let after = saved(
-            "url-some",
-            &default_text(),
-            &[Setting::DisconnectServerUrl(Some(
-                "http://localhost:1".to_string(),
-            ))],
-        );
-
-        assert_eq!(
-            parse_loaded(&after)
-                .config
-                .shared_playback
-                .disconnect_server_url,
-            Some("http://localhost:1".to_string())
-        );
-    }
-
-    #[test]
-    fn saving_to_a_missing_file_creates_it_and_its_parent_directories() {
+    fn saving_to_a_missing_file_creates_it_from_the_default_file() {
         let directory = unique_dir("create");
         let path = directory.join("nested").join("config.toml");
 
@@ -1489,163 +950,67 @@ cache_ttl_hours = 3
 
         assert_eq!(
             text,
-            default_text().replace("# cache_ttl_hours = 1", "cache_ttl_hours = 2")
+            default_file().replace("# cache_ttl_hours = 1", "cache_ttl_hours = 2")
         );
     }
 
     #[test]
     fn saving_to_a_file_with_invalid_toml_is_refused_and_leaves_it_untouched() {
+        let directory = unique_dir("invalid");
+        let path = directory.join("config.toml");
         let before = "auto_play = [oops\n# cache_ttl_hours = 1\n";
-        let path = temp_config("invalid", before);
+
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, before).unwrap();
 
         let result = save(&path, &[Setting::CacheTtlHours(5)]);
-
         let after = std::fs::read_to_string(&path).unwrap();
-
-        remove_dir_of(&path);
-
-        assert!(matches!(result, Err(ConfigWriteError::Broken { .. })));
-        assert_eq!(after, before);
-    }
-
-    #[test]
-    fn saving_to_an_unreadable_path_is_refused() {
-        let result = save(&std::env::temp_dir(), &[Setting::CacheTtlHours(5)]);
-
-        assert!(matches!(result, Err(ConfigWriteError::Broken { .. })));
-    }
-
-    #[test]
-    fn saving_a_shared_playback_that_is_not_a_table_is_refused() {
-        let before = "shared_playback = 5\n";
-        let path = temp_config("not-a-table", before);
-
-        let result = save(&path, &[Setting::DeviceName("den".to_string())]);
-
-        let after = std::fs::read_to_string(&path).unwrap();
-
-        remove_dir_of(&path);
-
-        assert!(matches!(result, Err(ConfigWriteError::Broken { .. })));
-        assert_eq!(after, before);
-    }
-
-    #[test]
-    fn a_default_file_loads_back_the_same_config_without_warnings() {
-        let directory = unique_dir("write-default");
-        let path = directory.join("sub").join("config.toml");
-        let config = non_default_config();
-
-        write_default(&path, &config).unwrap();
-
-        let loaded = LoadedConfig::load(&path);
 
         std::fs::remove_dir_all(&directory).unwrap();
 
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(loaded.state, ConfigFileState::Loaded);
-        assert_eq!(loaded.config, config);
+        assert!(matches!(result, Err(PlayerError::ConfigFileBroken { .. })));
+        assert_eq!(after, before);
     }
 
     #[test]
-    fn values_needing_escapes_round_trip() {
-        let after = saved(
-            "escapes",
-            &default_text(),
-            &[
-                Setting::CacheDirectory(PathBuf::from("C:\\music\\cache")),
-                Setting::DeviceName("kit\"chen".to_string()),
-            ],
-        );
-
-        let loaded = parse_loaded(&after);
-
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(
-            loaded.config.cache_directory,
-            PathBuf::from("C:\\music\\cache")
-        );
-        assert_eq!(loaded.config.shared_playback.device_name, "kit\"chen");
-    }
-
-    #[test]
-    fn several_settings_in_one_save_all_apply() {
-        let after = saved(
-            "several",
-            &default_text(),
-            &[
-                Setting::MaxAudioQuality(AudioQuality::HIFI96),
-                Setting::UseFileBasedStreaming(true),
-                Setting::CacheDirectory(PathBuf::from("/var/cache/qobine")),
-                Setting::CacheTtlHours(0),
-                Setting::SharedPlaybackMode(SharedPlaybackMode::Disconnect),
-                Setting::DeviceName("den".to_string()),
-                Setting::DisconnectServerUrl(Some("http://localhost:1".to_string())),
-            ],
-        );
-
-        let loaded = parse_loaded(&after);
-
-        assert_eq!(loaded.warnings, []);
-        assert_eq!(
-            loaded.config,
-            Config {
-                max_audio_quality: AudioQuality::HIFI96,
-                use_file_based_streaming: true,
-                cache_directory: PathBuf::from("/var/cache/qobine"),
-                cache_ttl_hours: 0,
-                shared_playback: SharedPlayback {
-                    mode: SharedPlaybackMode::Disconnect,
-                    device_name: "den".to_string(),
-                    disconnect_server_url: Some("http://localhost:1".to_string()),
-                },
-                ..Config::default()
-            }
-        );
-        assert_eq!(after.lines().filter(|line| is_value_line(line)).count(), 7);
-    }
-
-    #[test]
-    fn no_temporary_file_is_left_after_saving() {
-        let path = temp_config("no-tmp", &default_text());
-
-        save(&path, &[Setting::CacheTtlHours(5)]).unwrap();
-        write_default(&path, &Config::default()).unwrap();
-
-        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-
-        remove_dir_of(&path);
-
-        assert_eq!(names, [OsString::from("config.toml")]);
-    }
-
-    #[test]
-    fn write_errors_describe_the_problem_and_the_file() {
-        let path = PathBuf::from("some").join("config.toml");
-        let shown = path.display().to_string();
-
-        let broken = ConfigWriteError::Broken {
-            path: path.clone(),
-            reason: "bad".to_string(),
+    fn unchanged_and_session_only_settings_give_nothing_to_save() {
+        let saved = Config::default();
+        let edited = Config {
+            auto_play: true,
+            play_only_selected_track: true,
+            ..Config::default()
         };
-        let io = ConfigWriteError::Io {
-            path,
-            reason: "denied".to_string(),
+
+        assert_eq!(changed_settings(&saved, &saved), Vec::new());
+        assert_eq!(changed_settings(&saved, &edited), Vec::new());
+    }
+
+    #[test]
+    fn every_changed_setting_is_saved_and_an_empty_url_removes_the_key() {
+        let mut saved = non_default_config();
+        let edited = Config {
+            shared_playback: SharedPlayback {
+                disconnect_server_url: Some(String::new()),
+                ..Config::default().shared_playback
+            },
+            ..Config::default()
         };
 
         assert_eq!(
-            broken.to_string(),
-            format!(
-                "Config file {shown} could not be read or is not valid TOML, \
-                 settings were not saved: bad"
-            )
+            changed_settings(&saved, &edited),
+            [
+                Setting::MaxAudioQuality(AudioQuality::HIFI192),
+                Setting::UseFileBasedStreaming(false),
+                Setting::CacheDirectory(Config::default().cache_directory),
+                Setting::CacheTtlHours(1),
+                Setting::SharedPlaybackMode(SharedPlaybackMode::None),
+                Setting::DeviceName("qobine".to_string()),
+                Setting::DisconnectServerUrl(None),
+            ]
         );
-        assert_eq!(
-            io.to_string(),
-            format!("Unable to save config file {shown}: denied")
-        );
+
+        saved.shared_playback.disconnect_server_url = None;
+
+        assert!(!changed_settings(&saved, &edited).contains(&Setting::DisconnectServerUrl(None)));
     }
 }

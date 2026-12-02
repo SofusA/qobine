@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use cli_module::ParsedDisconnect;
 use cli_module::SharedPlaybackConfig;
-use cli_module::changed_settings;
 use cli_module::save_settings;
 use gtk::gio;
 use gtk::prelude::*;
@@ -18,6 +17,7 @@ use libadwaita as adw;
 use player_module::AudioQuality;
 use player_module::config::Config;
 use player_module::config::SharedPlaybackMode;
+use player_module::config::changed_settings;
 use player_module::database::Database;
 use tokio::sync::mpsc;
 

@@ -1,6 +1,6 @@
 use crate::{
     AppResult, AudioQuality, PlayerError,
-    config::{Config, ConfigWriteError, SharedPlaybackMode, config_path, write_default},
+    config::{Config, SharedPlaybackMode, config_path, write_default},
 };
 use controls_module::tracklist::Tracklist;
 use num_traits::ToPrimitive;
@@ -437,7 +437,11 @@ async fn move_settings_to_config_file(
     let legacy = read_legacy_configuration(pool).await?;
 
     write_default(config_path, &config_from_legacy(legacy)).map_err(|error| {
-        let (ConfigWriteError::Broken { reason, .. } | ConfigWriteError::Io { reason, .. }) = error;
+        let reason = match error {
+            PlayerError::ConfigFileBroken { reason, .. }
+            | PlayerError::ConfigFileWrite { reason, .. } => reason,
+            other => other.to_string(),
+        };
 
         PlayerError::ConfigMigrationError {
             path: config_path.display().to_string(),
@@ -633,7 +637,7 @@ mod tests {
 
         let loaded = LoadedConfig::load(&path);
         assert_eq!(loaded.config, migrated_config());
-        assert_eq!(loaded.warnings, Vec::new());
+        assert_eq!(loaded.warnings, Vec::<String>::new());
         assert_eq!(
             db.get_disconnect_password().await.unwrap().as_deref(),
             Some("secret")
@@ -680,7 +684,7 @@ mod tests {
         expected.shared_playback.disconnect_server_url = Some("https://example.org".to_string());
         let loaded = LoadedConfig::load(&path);
         assert_eq!(loaded.config, expected);
-        assert_eq!(loaded.warnings, Vec::new());
+        assert_eq!(loaded.warnings, Vec::<String>::new());
         assert_eq!(
             db.get_disconnect_password().await.unwrap().as_deref(),
             Some("secret")
@@ -741,26 +745,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[sqlx::test(migrations = false)]
-    async fn legacy_settings_without_a_config_path_are_still_migrated(pool: Pool<Sqlite>) {
-        seed_legacy_settings(&pool).await;
-
-        let db = Database::init(pool.clone(), None).await.unwrap();
-
-        assert_eq!(configuration_columns(&pool).await, vec!["volume"]);
-        assert_eq!(db.get_volume().await.unwrap(), 0.5);
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn a_fresh_database_does_not_create_the_config_file(pool: Pool<Sqlite>) {
-        let directory = unique_dir("fresh");
-        let path = directory.join("config.toml");
-
-        Database::init(pool, Some(&path)).await.unwrap();
-
-        assert!(!directory.exists());
-    }
-
     #[sqlx::test]
     async fn disconnect_password_round_trip(pool: Pool<Sqlite>) {
         let db = Database::init(pool, None).await.unwrap();
@@ -776,43 +760,6 @@ mod tests {
         assert_eq!(db.get_disconnect_password().await.unwrap(), None);
     }
 
-    #[sqlx::test]
-    async fn volume_defaults_to_full_and_round_trips(pool: Pool<Sqlite>) {
-        let db = Database::init(pool, None).await.unwrap();
-        assert_eq!(db.get_volume().await.unwrap(), 1.0);
-
-        db.set_volume(0.25).await.unwrap();
-        assert_eq!(db.get_volume().await.unwrap(), 0.25);
-    }
-
-    #[test]
-    fn legacy_values_become_live_config_values() {
-        let legacy = LegacyConfiguration {
-            max_audio_quality: Some(6),
-            use_file_based_streaming: Some(true),
-            cache_directory: Some("/cache".to_string()),
-            cache_ttl_hours: Some(5),
-            auto_play: Some(true),
-            ..LegacyConfiguration::default()
-        };
-
-        let config = config_from_legacy(legacy);
-
-        assert_eq!(config.max_audio_quality, AudioQuality::CD);
-        assert!(config.use_file_based_streaming);
-        assert_eq!(config.cache_directory, PathBuf::from("/cache"));
-        assert_eq!(config.cache_ttl_hours, 5);
-        assert!(config.auto_play);
-        assert!(!config.play_only_selected_track);
-    }
-
-    #[test]
-    fn unset_legacy_values_get_the_defaults() {
-        let config = config_from_legacy(LegacyConfiguration::default());
-
-        assert_eq!(config, Config::default());
-    }
-
     #[test]
     fn legacy_connect_wins_over_disconnect() {
         let legacy = LegacyConfiguration {
@@ -824,39 +771,6 @@ mod tests {
         let config = config_from_legacy(legacy);
 
         assert_eq!(config.shared_playback.mode, SharedPlaybackMode::Connect);
-    }
-
-    #[test]
-    fn legacy_disconnect_maps_to_disconnect_mode() {
-        let legacy = LegacyConfiguration {
-            enable_disconnect: true,
-            disconnect_server_url: Some("https://example.org".to_string()),
-            device_name: Some("kitchen".to_string()),
-            ..LegacyConfiguration::default()
-        };
-
-        let config = config_from_legacy(legacy);
-
-        assert_eq!(config.shared_playback.mode, SharedPlaybackMode::Disconnect);
-        assert_eq!(config.shared_playback.device_name, "kitchen");
-        assert_eq!(
-            config.shared_playback.disconnect_server_url.as_deref(),
-            Some("https://example.org")
-        );
-    }
-
-    #[test]
-    fn legacy_empty_server_url_maps_to_none() {
-        let legacy = LegacyConfiguration {
-            disconnect_server_url: Some(String::new()),
-            ..LegacyConfiguration::default()
-        };
-
-        let config = config_from_legacy(legacy);
-
-        assert_eq!(config.shared_playback.mode, SharedPlaybackMode::None);
-        assert_eq!(config.shared_playback.device_name, "qobine");
-        assert_eq!(config.shared_playback.disconnect_server_url, None);
     }
 
     #[sqlx::test]

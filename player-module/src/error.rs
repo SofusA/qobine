@@ -51,6 +51,18 @@ pub enum PlayerError {
         path: String,
         reason: String,
     },
+    #[snafu(display(
+        "Config file {path} could not be read or is not valid TOML, settings were not saved: {reason}"
+    ))]
+    ConfigFileBroken {
+        path: String,
+        reason: String,
+    },
+    #[snafu(display("Unable to save config file {path}: {reason}"))]
+    ConfigFileWrite {
+        path: String,
+        reason: String,
+    },
     #[snafu(display("Unable to find database location"))]
     DatabaseLocationError,
     #[snafu(display("Database error: {source}"))]

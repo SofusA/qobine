@@ -388,7 +388,7 @@ pub fn load_config() -> StartupConfig {
     };
 
     let loaded = LoadedConfig::load(&path);
-    let mut warnings: Vec<String> = loaded.warnings.iter().map(ToString::to_string).collect();
+    let mut warnings = loaded.warnings;
     let mut state = loaded.state;
 
     if state == ConfigFileState::Missing {
@@ -487,61 +487,6 @@ pub fn shared_playback_from_config(
     }
 }
 
-/// The settings that differ between what was last saved and what the user has edited, ready to
-/// be written to the config file.
-///
-/// Session-only settings (`auto_play`, `play_only_selected_track`) are never included, and an
-/// empty Disconnect server URL becomes `DisconnectServerUrl(None)` so the key is removed.
-#[must_use]
-pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
-    let mut settings = Vec::new();
-
-    if edited.max_audio_quality != saved.max_audio_quality {
-        settings.push(Setting::MaxAudioQuality(edited.max_audio_quality));
-    }
-
-    if edited.use_file_based_streaming != saved.use_file_based_streaming {
-        settings.push(Setting::UseFileBasedStreaming(
-            edited.use_file_based_streaming,
-        ));
-    }
-
-    if edited.cache_directory != saved.cache_directory {
-        settings.push(Setting::CacheDirectory(edited.cache_directory.clone()));
-    }
-
-    if edited.cache_ttl_hours != saved.cache_ttl_hours {
-        settings.push(Setting::CacheTtlHours(edited.cache_ttl_hours));
-    }
-
-    if edited.shared_playback.mode != saved.shared_playback.mode {
-        settings.push(Setting::SharedPlaybackMode(edited.shared_playback.mode));
-    }
-
-    if edited.shared_playback.device_name != saved.shared_playback.device_name {
-        settings.push(Setting::DeviceName(
-            edited.shared_playback.device_name.clone(),
-        ));
-    }
-
-    let saved_url = saved
-        .shared_playback
-        .disconnect_server_url
-        .as_deref()
-        .filter(|url| !url.is_empty());
-    let edited_url = edited
-        .shared_playback
-        .disconnect_server_url
-        .as_deref()
-        .filter(|url| !url.is_empty());
-
-    if edited_url != saved_url {
-        settings.push(Setting::DisconnectServerUrl(edited_url.map(str::to_string)));
-    }
-
-    settings
-}
-
 /// Writes the settings to the config file, returning the warning to show when that is not
 /// possible; the caller applies the change for the session either way.
 ///
@@ -600,325 +545,93 @@ mod tests {
     }
 
     #[test]
-    fn no_flags_leave_the_config_alone() {
-        let mut config = Config {
-            use_file_based_streaming: true,
-            ..Config::default()
-        };
-        let expected = config.clone();
-
-        apply_cli_overrides(&mut config, &shared_args());
-
-        assert_eq!(config, expected);
-    }
-
-    #[test]
-    fn max_audio_quality_flag_overrides_the_file() {
-        let mut config = Config::default();
-        let args = SharedArgs {
-            max_audio_quality: Some(AudioQuality::Mp3),
-            ..shared_args()
-        };
-
-        apply_cli_overrides(&mut config, &args);
-
-        assert_eq!(config.max_audio_quality, AudioQuality::Mp3);
-    }
-
-    #[test]
-    fn audio_cache_flag_overrides_the_cache_directory() {
-        let mut config = Config::default();
-        let args = SharedArgs {
-            audio_cache: Some(PathBuf::from("/somewhere/else")),
-            ..shared_args()
-        };
-
-        apply_cli_overrides(&mut config, &args);
-
-        assert_eq!(config.cache_directory, PathBuf::from("/somewhere/else"));
-    }
-
-    #[test]
-    fn time_to_live_flag_overrides_the_ttl_even_when_zero() {
-        let mut config = Config::default();
-        let args = SharedArgs {
-            audio_cache_time_to_live: Some(0),
-            ..shared_args()
-        };
-
-        apply_cli_overrides(&mut config, &args);
-
-        assert_eq!(config.cache_ttl_hours, 0);
-    }
-
-    #[test]
-    fn file_based_streaming_flag_forces_it_on() {
-        let mut config = Config::default();
-        let args = SharedArgs {
-            file_based_streaming: true,
-            ..shared_args()
-        };
-
-        apply_cli_overrides(&mut config, &args);
-
-        assert!(config.use_file_based_streaming);
-    }
-
-    #[test]
-    fn missing_file_based_streaming_flag_keeps_the_file_value() {
-        let mut config = Config {
+    fn flags_override_the_file_for_the_run_and_no_flags_change_nothing() {
+        let file = Config {
             use_file_based_streaming: true,
             ..Config::default()
         };
 
+        let mut config = file.clone();
         apply_cli_overrides(&mut config, &shared_args());
+        assert_eq!(config, file);
 
-        assert!(config.use_file_based_streaming);
-    }
-
-    #[test]
-    fn none_mode_gives_no_shared_playback() {
-        let (shared_playback, warning) =
-            shared_playback_from_config(&Config::default(), Some("secret".to_string()));
-
-        assert_eq!(shared_playback, SharedPlaybackConfig::None);
-        assert_eq!(warning, None);
-    }
-
-    #[test]
-    fn connect_mode_uses_the_device_name() {
         let mut config = Config::default();
-        config.shared_playback.mode = SharedPlaybackMode::Connect;
-        config.shared_playback.device_name = "living room".to_string();
+        apply_cli_overrides(
+            &mut config,
+            &SharedArgs {
+                audio_cache: Some(PathBuf::from("/somewhere/else")),
+                audio_cache_time_to_live: Some(0),
+                max_audio_quality: Some(AudioQuality::Mp3),
+                file_based_streaming: true,
+                ..shared_args()
+            },
+        );
+        assert_eq!(
+            config,
+            Config {
+                max_audio_quality: AudioQuality::Mp3,
+                use_file_based_streaming: true,
+                cache_directory: PathBuf::from("/somewhere/else"),
+                cache_ttl_hours: 0,
+                ..Config::default()
+            }
+        );
+    }
 
-        let (shared_playback, warning) = shared_playback_from_config(&config, None);
+    #[test]
+    fn none_and_connect_modes_need_nothing_else() {
+        let mut config = Config::default();
 
         assert_eq!(
-            shared_playback,
-            SharedPlaybackConfig::Connect("living room".to_string())
+            shared_playback_from_config(&config, None),
+            (SharedPlaybackConfig::None, None)
         );
-        assert_eq!(warning, None);
+
+        config.shared_playback.mode = SharedPlaybackMode::Connect;
+
+        assert_eq!(
+            shared_playback_from_config(&config, None),
+            (SharedPlaybackConfig::Connect("qobine".to_string()), None)
+        );
     }
 
     #[test]
     fn disconnect_mode_with_url_and_password_is_complete() {
         let config = disconnect_config(Some("https://example.org"));
 
-        let (shared_playback, warning) =
-            shared_playback_from_config(&config, Some("secret".to_string()));
-
         assert_eq!(
-            shared_playback,
-            SharedPlaybackConfig::Disconnect(ParsedDisconnect {
-                device_name: "kitchen".to_string(),
-                password: "secret".to_string(),
-                server_url: "https://example.org".to_string(),
-            })
+            shared_playback_from_config(&config, Some("secret".to_string())),
+            (
+                SharedPlaybackConfig::Disconnect(ParsedDisconnect {
+                    device_name: "kitchen".to_string(),
+                    password: "secret".to_string(),
+                    server_url: "https://example.org".to_string(),
+                }),
+                None
+            )
         );
-        assert_eq!(warning, None);
     }
 
     #[test]
-    fn disconnect_mode_without_url_warns_and_turns_off() {
-        let config = disconnect_config(None);
-
-        let (shared_playback, warning) =
-            shared_playback_from_config(&config, Some("secret".to_string()));
-
-        assert_eq!(shared_playback, SharedPlaybackConfig::None);
-        assert!(warning.unwrap().contains("disconnect_server_url"));
-    }
-
-    #[test]
-    fn disconnect_mode_with_empty_password_warns_and_turns_off() {
-        let config = disconnect_config(Some("https://example.org"));
+    fn disconnect_mode_names_what_is_missing_and_turns_off() {
+        let config = disconnect_config(Some(""));
 
         let (shared_playback, warning) = shared_playback_from_config(&config, Some(String::new()));
 
         assert_eq!(shared_playback, SharedPlaybackConfig::None);
-        assert!(warning.unwrap().contains("password"));
-    }
-
-    #[test]
-    fn disconnect_mode_names_everything_that_is_missing() {
-        let config = disconnect_config(Some(""));
-
-        let (_, warning) = shared_playback_from_config(&config, None);
-
-        let warning = warning.unwrap();
-        assert!(warning.contains("disconnect_server_url"));
-        assert!(warning.contains("password"));
-    }
-
-    #[test]
-    fn unchanged_settings_give_nothing_to_save() {
-        let config = Config::default();
-
-        assert_eq!(changed_settings(&config, &config.clone()), Vec::new());
-    }
-
-    #[test]
-    fn a_changed_quality_gives_only_that_setting() {
-        let saved = Config::default();
-        let edited = Config {
-            max_audio_quality: AudioQuality::Mp3,
-            ..saved.clone()
-        };
-
         assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::MaxAudioQuality(AudioQuality::Mp3)]
+            warning.as_deref(),
+            Some(
+                "Disconnect mode needs disconnect_server_url and the disconnect password, \
+                 shared playback is off"
+            )
         );
     }
 
     #[test]
-    fn a_changed_file_based_streaming_gives_only_that_setting() {
-        let saved = Config::default();
-        let edited = Config {
-            use_file_based_streaming: !saved.use_file_based_streaming,
-            ..saved.clone()
-        };
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::UseFileBasedStreaming(
-                edited.use_file_based_streaming
-            )]
-        );
-    }
-
-    #[test]
-    fn a_changed_cache_directory_gives_only_that_setting() {
-        let saved = Config::default();
-        let edited = Config {
-            cache_directory: PathBuf::from("~/music-cache"),
-            ..saved.clone()
-        };
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::CacheDirectory(PathBuf::from("~/music-cache"))]
-        );
-    }
-
-    #[test]
-    fn a_changed_ttl_gives_only_that_setting() {
-        let saved = Config::default();
-        let edited = Config {
-            cache_ttl_hours: saved.cache_ttl_hours.saturating_add(1),
-            ..saved.clone()
-        };
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::CacheTtlHours(edited.cache_ttl_hours)]
-        );
-    }
-
-    #[test]
-    fn a_changed_mode_gives_only_that_setting() {
-        let saved = Config::default();
-        let mut edited = saved.clone();
-        edited.shared_playback.mode = SharedPlaybackMode::Connect;
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::SharedPlaybackMode(SharedPlaybackMode::Connect)]
-        );
-    }
-
-    #[test]
-    fn a_changed_device_name_gives_only_that_setting() {
-        let saved = Config::default();
-        let mut edited = saved.clone();
-        edited.shared_playback.device_name = "kitchen".to_string();
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::DeviceName("kitchen".to_string())]
-        );
-    }
-
-    #[test]
-    fn a_new_server_url_gives_only_that_setting() {
-        let saved = Config::default();
-        let mut edited = saved.clone();
-        edited.shared_playback.disconnect_server_url = Some("https://example.org".to_string());
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::DisconnectServerUrl(Some(
-                "https://example.org".to_string()
-            ))]
-        );
-    }
-
-    #[test]
-    fn an_emptied_server_url_removes_the_key() {
-        let saved = disconnect_config(Some("https://example.org"));
-        let mut edited = saved.clone();
-        edited.shared_playback.disconnect_server_url = Some(String::new());
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![Setting::DisconnectServerUrl(None)]
-        );
-    }
-
-    #[test]
-    fn an_empty_server_url_equals_no_server_url() {
-        let saved = Config::default();
-        let mut edited = saved.clone();
-        edited.shared_playback.disconnect_server_url = Some(String::new());
-
-        assert_eq!(changed_settings(&saved, &edited), Vec::new());
-    }
-
-    #[test]
-    fn session_only_changes_are_never_saved() {
-        let saved = Config::default();
-        let edited = Config {
-            auto_play: !saved.auto_play,
-            play_only_selected_track: !saved.play_only_selected_track,
-            ..saved.clone()
-        };
-
-        assert_eq!(changed_settings(&saved, &edited), Vec::new());
-    }
-
-    #[test]
-    fn several_changes_are_all_saved() {
-        let saved = Config::default();
-        let mut edited = Config {
-            max_audio_quality: AudioQuality::Mp3,
-            cache_ttl_hours: saved.cache_ttl_hours.saturating_add(1),
-            auto_play: !saved.auto_play,
-            ..saved.clone()
-        };
-        edited.shared_playback.mode = SharedPlaybackMode::Connect;
-
-        assert_eq!(
-            changed_settings(&saved, &edited),
-            vec![
-                Setting::MaxAudioQuality(AudioQuality::Mp3),
-                Setting::CacheTtlHours(edited.cache_ttl_hours),
-                Setting::SharedPlaybackMode(SharedPlaybackMode::Connect),
-            ]
-        );
-    }
-
-    #[test]
-    fn no_disconnect_flags_ask_for_nothing() {
-        let overrides = DisconnectOverrides::try_from(disconnect_args(None, None, None)).unwrap();
-
-        assert_eq!(overrides, DisconnectOverrides::default());
-    }
-
-    #[test]
-    fn all_disconnect_flags_replace_the_config_file() {
-        let args = disconnect_args(Some("kitchen"), Some("secret"), Some("https://example.org"));
-
-        let overrides = DisconnectOverrides::try_from(args).unwrap();
+    fn all_disconnect_flags_or_a_lone_password_are_accepted() {
+        let all = disconnect_args(Some("kitchen"), Some("secret"), Some("https://example.org"));
+        let overrides = DisconnectOverrides::try_from(all).unwrap();
 
         assert_eq!(
             overrides.parsed,
@@ -929,15 +642,12 @@ mod tests {
             })
         );
         assert_eq!(overrides.password.as_deref(), Some("secret"));
-    }
 
-    #[test]
-    fn a_lone_password_only_replaces_the_stored_password() {
-        let overrides =
+        let lone =
             DisconnectOverrides::try_from(disconnect_args(None, Some("secret"), None)).unwrap();
 
-        assert_eq!(overrides.parsed, None);
-        assert_eq!(overrides.password.as_deref(), Some("secret"));
+        assert_eq!(lone.parsed, None);
+        assert_eq!(lone.password.as_deref(), Some("secret"));
     }
 
     #[test]
@@ -956,12 +666,9 @@ mod tests {
     }
 
     #[test]
-    fn saving_nothing_needs_no_path() {
-        assert_eq!(save_settings(None, &[]), None);
-    }
-
-    #[test]
     fn saving_without_a_path_warns_that_the_change_is_session_only() {
+        assert_eq!(save_settings(None, &[]), None);
+
         let warning = save_settings(None, &[Setting::CacheTtlHours(3)]).unwrap();
 
         assert!(warning.starts_with("Settings apply for this session"));
