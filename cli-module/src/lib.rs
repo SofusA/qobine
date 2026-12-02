@@ -322,6 +322,7 @@ pub async fn create_player(
         client,
         volume,
         config.auto_play,
+        config.play_only_selected_track,
         broadcast,
         &config.cache_directory,
         database,

@@ -10,20 +10,28 @@ pub enum ControlCommand {
     Album {
         id: String,
         index: usize,
+        #[serde(default)]
+        from_selection: bool,
     },
     Playlist {
         id: u32,
         index: usize,
         shuffle: bool,
+        #[serde(default)]
+        from_selection: bool,
     },
     ArtistTopTracks {
         artist_id: u32,
         index: usize,
+        #[serde(default)]
+        from_selection: bool,
     },
     Tracks {
         tracks: Vec<Track>,
         shuffle: bool,
         index: usize,
+        #[serde(default)]
+        from_selection: bool,
     },
     Track {
         id: u32,
@@ -47,6 +55,9 @@ pub enum ControlCommand {
         volume: f32,
     },
     SetAutoPlay {
+        enable: bool,
+    },
+    SetPlayOnlySelectedTrack {
         enable: bool,
     },
     AddTracksToQueue {
@@ -130,26 +141,68 @@ impl Controls {
         self.send(ControlCommand::Pause);
     }
 
+    /// Plays the album from the track at `index`, queueing all of it.
     pub fn play_album(&self, id: &str, index: usize) {
         self.send(ControlCommand::Album {
             id: id.to_string(),
             index,
+            from_selection: false,
         });
     }
 
+    /// Plays the album track the user picked from the list; with "play only the selected track"
+    /// on, only that track is queued.
+    pub fn play_album_track(&self, id: &str, index: usize) {
+        self.send(ControlCommand::Album {
+            id: id.to_string(),
+            index,
+            from_selection: true,
+        });
+    }
+
+    /// Plays the playlist from the track at `index`, queueing all of it.
     pub fn play_playlist(&self, id: u32, index: usize, shuffle: bool) {
-        self.send(ControlCommand::Playlist { id, index, shuffle });
+        self.send(ControlCommand::Playlist {
+            id,
+            index,
+            shuffle,
+            from_selection: false,
+        });
+    }
+
+    /// Plays the playlist track the user picked from the list; with "play only the selected
+    /// track" on, only that track is queued.
+    pub fn play_playlist_track(&self, id: u32, index: usize) {
+        self.send(ControlCommand::Playlist {
+            id,
+            index,
+            shuffle: false,
+            from_selection: true,
+        });
     }
 
     pub fn play_track(&self, id: u32) {
         self.send(ControlCommand::Track { id });
     }
 
+    /// Plays the tracks from `index`, queueing all of them.
     pub fn play_tracks(&self, tracks: &[Track], shuffle: bool, index: usize) {
         self.send(ControlCommand::Tracks {
             tracks: tracks.to_vec(),
             shuffle,
             index,
+            from_selection: false,
+        });
+    }
+
+    /// Plays the track the user picked from a list of tracks; with "play only the selected
+    /// track" on, only that track is queued.
+    pub fn play_selected_track(&self, tracks: &[Track], index: usize) {
+        self.send(ControlCommand::Tracks {
+            tracks: tracks.to_vec(),
+            shuffle: false,
+            index,
+            from_selection: true,
         });
     }
 
@@ -165,8 +218,23 @@ impl Controls {
         self.send(ControlCommand::RemoveIndexFromQueue { index });
     }
 
+    /// Plays the artist's top tracks from the track at `index`, queueing all of them.
     pub fn play_top_tracks(&self, artist_id: u32, index: usize) {
-        self.send(ControlCommand::ArtistTopTracks { artist_id, index });
+        self.send(ControlCommand::ArtistTopTracks {
+            artist_id,
+            index,
+            from_selection: false,
+        });
+    }
+
+    /// Plays the top track the user picked from the list; with "play only the selected track"
+    /// on, only that track is queued.
+    pub fn play_top_track(&self, artist_id: u32, index: usize) {
+        self.send(ControlCommand::ArtistTopTracks {
+            artist_id,
+            index,
+            from_selection: true,
+        });
     }
 
     pub fn skip_to_position(&self, index: usize, force: bool) {
@@ -182,6 +250,11 @@ impl Controls {
 
     pub fn set_auto_play(&self, enable: bool) {
         self.send(ControlCommand::SetAutoPlay { enable });
+    }
+
+    /// Turns "play only the selected track" on or off for this session; nothing is saved.
+    pub fn set_play_only_selected_track(&self, enable: bool) {
+        self.send(ControlCommand::SetPlayOnlySelectedTrack { enable });
     }
 
     /// Set absolute current position
@@ -252,4 +325,26 @@ impl Controls {
 pub struct NewQueueItem {
     pub track_id: u32,
     pub connect_id: i32,
+}
+
+#[allow(clippy::unwrap_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_album_command_from_an_older_peer_is_not_from_selection() {
+        let json = r#"{"Album":{"id":"abc","index":2}}"#;
+
+        let command: ControlCommand = serde_json::from_str(json).unwrap();
+
+        assert!(matches!(
+            command,
+            ControlCommand::Album {
+                index: 2,
+                from_selection: false,
+                ..
+            }
+        ));
+    }
 }
