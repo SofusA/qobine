@@ -107,6 +107,46 @@ Install your favorites app.
 
 Run `--help` or `<subcommand> --help` to see all available options.
 
+## Configuration
+
+Settings live in a TOML file:
+
+- `~/.config/qobine/config.toml` on every OS, including macOS and Windows
+  (`C:\Users\<name>\.config\qobine\config.toml`).
+- `$XDG_CONFIG_HOME/qobine/config.toml` when `XDG_CONFIG_HOME` is set. The
+  Flatpak build uses its own, `~/.var/app/io.github.sofusa.qobine/config`.
+
+The file is generated on first start with every option documented and commented
+out at its default value, so a future change of a default still reaches you
+unless you set the option yourself. Deleting the file generates it again.
+Settings from an older version, which were kept in the database, are moved to
+the file automatically once.
+
+```toml
+# Highest quality to stream: mp3 | cd | hifi96 | hifi192
+max_audio_quality = "cd"
+
+# Hours before cached audio is deleted. 0 disables cleanup.
+cache_ttl_hours = 6
+
+[shared_playback]
+mode = "connect"                 # none | connect | disconnect
+device_name = "livingroom"
+```
+
+- Command line flags override the file for that run only, and are never written
+  to it.
+- The terminal and GNOME preferences save the options you change to the file,
+  and keep your comments. Options marked "(this session)", `auto_play` and
+  `play_only_selected_track`, are only starting values: toggling them lasts
+  until qobine is closed.
+- Changes made by hand need a restart. If the file cannot be read, qobine warns
+  and uses the defaults without overwriting the file. If only one section has a
+  bad value, only that section uses its defaults.
+- The disconnect password is not in the file, as the file is meant to be safe
+  to share. Set it in preferences, with `--disconnect-password`, or with the
+  `QOBINE_DISCONNECT_PASSWORD` environment variable.
+
 ## Contribution
 
 Feature requests, issues and contributions are very welcome.

@@ -16,6 +16,8 @@ words = [
     "streaminfo",
     "subtab",
     "tera",
+    "toml",
     "tracklist",
     "unstreamable",
+    "xdg",
 ]
