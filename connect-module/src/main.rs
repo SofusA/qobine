@@ -14,7 +14,7 @@ use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use clap::Parser;
 
 #[derive(Parser)]
-#[clap(author, about, long_about = None)]
+#[clap(author, about, version, long_about = None)]
 struct Arguments {
     #[clap(flatten)]
     shared: SharedArgs,
