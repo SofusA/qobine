@@ -348,12 +348,15 @@ pub fn write_default(path: &Path, config: &Config) -> AppResult<()> {
     write_atomic(path, &text)
 }
 
-/// The default file with the default cache directory of this OS filled in.
+/// The default file with the default cache directory of this OS filled in. Line endings are
+/// normalized to `\n`, since a Windows checkout can embed the template with `\r\n`.
 fn default_file() -> String {
     let cache_directory = Config::default().cache_directory;
     let quoted = toml::Value::from(cache_directory.to_string_lossy().into_owned()).to_string();
 
-    DEFAULT_FILE.replace(CACHE_DIRECTORY_PLACEHOLDER, &quoted)
+    DEFAULT_FILE
+        .replace("\r\n", "\n")
+        .replace(CACHE_DIRECTORY_PLACEHOLDER, &quoted)
 }
 
 /// The file text with `settings` applied. A commented-out default such as `# mode = "none"`
