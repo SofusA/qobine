@@ -30,6 +30,10 @@ open Cargo.toml
 | update workspace.package.version $cargo_version
 | save --force Cargo.toml
 
+# Make sure cargo.lock is up do date
+just init-database
+cargo build
+
 # Commit the release metadata
 jj commit -m $"Release ($tag)"
 
