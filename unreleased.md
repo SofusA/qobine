@@ -12,3 +12,12 @@
 - Auto play toggles and quality changes from a Qobuz Connect controller no longer persist across restarts; the configuration file sets the starting value
 - Shared playback is set in the configuration file, except the Disconnect password, which stays in the database
 - On Windows the configuration file is in `%USERPROFILE%\.config\qobine`
+
+## Core player
+- Settings are moved from the database to a config file, `~/.config/qobine/config.toml`
+- Command line flags override the config file for that run
+- Fixed file based streaming and cache settings being ignored at startup
+- Auto play and quality changes from Qobuz Connect are no longer saved. Set the default in the config file
+- Added setting to only play the selected track
+- Added `QOBINE_DISCONNECT_PASSWORD` environment variable
+- Removed the `set-max-audio-quality` command. Use the config file instead
