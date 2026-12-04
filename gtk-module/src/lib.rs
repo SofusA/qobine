@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use adw::{Application, prelude::*};
 use cli_module::{SharedPlaybackConfig, SharedPlaybackDevice, SharedPlaybackDeviceId};
@@ -10,6 +10,7 @@ use libadwaita::{self as adw, ApplicationWindow};
 use player_module::{
     AppResult,
     client::{StreamClient, exchange_oauth_code},
+    config::Config,
     database::{Credentials, Database},
     error::PlayerError,
     notification::{Notification, NotificationBroadcast},
@@ -22,7 +23,10 @@ use webkit6::{WebView, prelude::*};
 
 use crate::{
     callbacks::{CallbackHandles, build_callbacks},
-    ui::{DetailPage, app_shell::AppShell, now_playing_bar::NowPlayingBar},
+    ui::{
+        DetailPage, app_shell::AppShell, now_playing_bar::NowPlayingBar,
+        preferences::PreferencesSettings,
+    },
 };
 
 mod callbacks;
@@ -43,6 +47,10 @@ pub fn init(
     shared_devices_rx: watch::Receiver<Vec<SharedPlaybackDevice>>,
     set_active_device_tx: mpsc::UnboundedSender<SharedPlaybackDeviceId>,
     shared_playback_config_sender: watch::Sender<SharedPlaybackConfig>,
+    config: Config,
+    config_path: Option<PathBuf>,
+    disconnect_password: Option<String>,
+    startup_warnings: Vec<String>,
 ) -> AppResult<()> {
     libadwaita::init().map_err(|err| PlayerError::Gtk {
         message: err.to_string(),
@@ -58,6 +66,13 @@ pub fn init(
     let (ui_sender, ui_receiver) = mpsc::unbounded_channel::<UiEvent>();
     let ui_receiver = RefCell::new(Some(ui_receiver));
 
+    // The channel holds these until the window exists and starts reading it.
+    for warning in startup_warnings {
+        if let Err(err) = ui_sender.send(UiEvent::Toast(warning)) {
+            tracing::error!("{err}");
+        }
+    }
+
     let app_id_for_window = app_id.clone();
 
     application.connect_activate({
@@ -70,6 +85,7 @@ pub fn init(
         let exit_sender = exit_sender.clone();
         let login_sender = login_sender;
         let ui_sender = ui_sender.clone();
+        let preferences_settings = (config, config_path, disconnect_password);
 
         move |app| {
             if let Some(window) = app.active_window() {
@@ -109,6 +125,11 @@ pub fn init(
                 shared_devices_rx.clone(),
                 &set_active_device_tx,
                 shared_playback_config_sender.clone(),
+                PreferencesSettings {
+                    config: preferences_settings.0.clone(),
+                    config_path: preferences_settings.1.clone(),
+                    disconnect_password: preferences_settings.2.clone(),
+                },
             );
         }
     });
@@ -175,6 +196,7 @@ fn build_ui(
     shared_devices_rx: watch::Receiver<Vec<SharedPlaybackDevice>>,
     set_active_device_tx: &mpsc::UnboundedSender<SharedPlaybackDeviceId>,
     shared_playback_config_sender: watch::Sender<SharedPlaybackConfig>,
+    preferences_settings: PreferencesSettings,
 ) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -220,6 +242,7 @@ fn build_ui(
         &on_open_artist,
         &on_open_playlist,
         &ui_sender,
+        preferences_settings,
     );
 
     let root_page = adw::NavigationPage::builder()

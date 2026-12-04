@@ -107,6 +107,20 @@ Install your favorites app.
 
 Run `--help` or `<subcommand> --help` to see all available options.
 
+## Configuration
+
+Settings are stored in `~/.config/qobine/config.toml`, or in
+`$XDG_CONFIG_HOME/qobine/config.toml` if that is set. The file is created on
+first start, with all options commented out at their default value.
+
+Settings from older versions are moved from the database to the file
+automatically.
+
+Command line flags override the config file, but are not saved to it.
+
+Changing settings in the tui or GNOME preferences saves them to the file. Changes
+made by hand need a restart.
+
 ## Contribution
 
 Feature requests, issues and contributions are very welcome.

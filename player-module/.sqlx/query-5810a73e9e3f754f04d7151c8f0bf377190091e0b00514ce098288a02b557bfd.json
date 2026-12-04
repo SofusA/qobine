@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "select volume from configuration where rowid = 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "volume",
+        "ordinal": 0,
+        "type_info": "Float"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "5810a73e9e3f754f04d7151c8f0bf377190091e0b00514ce098288a02b557bfd"
+}

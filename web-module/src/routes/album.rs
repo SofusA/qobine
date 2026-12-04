@@ -70,7 +70,7 @@ async fn play_track(
     State(state): State<Arc<AppState>>,
     Path((id, track_position)): Path<(String, usize)>,
 ) -> impl IntoResponse {
-    state.controls.play_album(&id, track_position);
+    state.controls.play_album_track(&id, track_position);
 }
 
 async fn set_favorite(

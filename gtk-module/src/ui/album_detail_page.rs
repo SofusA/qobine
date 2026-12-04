@@ -124,7 +124,7 @@ impl AlbumDetailPage {
             let controls = controls.clone();
             let album_id = album_id.clone();
             move |index| {
-                controls.play_album(&album_id, index);
+                controls.play_album_track(&album_id, index);
             }
         });
 

@@ -1,10 +1,11 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use cli_module::ParsedDisconnect;
 use cli_module::SharedPlaybackConfig;
-use futures::executor::block_on;
+use cli_module::save_settings;
 use gtk::gio;
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -14,11 +15,23 @@ use controls_module::ExitSender;
 use controls_module::controls::Controls;
 use libadwaita as adw;
 use player_module::AudioQuality;
-use player_module::database::Configuration;
+use player_module::config::Config;
+use player_module::config::SharedPlaybackMode;
+use player_module::config::changed_settings;
 use player_module::database::Database;
 use tokio::sync::mpsc;
 
 use crate::UiEventSender;
+
+/// What the preferences dialog starts from and saves to: the values last loaded or saved, where
+/// the config file lives and the disconnect password still stored in the database.
+pub struct PreferencesSettings {
+    pub config: Config,
+    pub config_path: Option<PathBuf>,
+    pub disconnect_password: Option<String>,
+}
+
+type SharedSettings = Rc<RefCell<PreferencesSettings>>;
 
 pub fn build_preferences_menu(
     app: &adw::Application,
@@ -27,6 +40,7 @@ pub fn build_preferences_menu(
     exit_sender: &ExitSender,
     audio_cache_ttl_sender: &mpsc::UnboundedSender<u32>,
     ui_event_sender: &UiEventSender,
+    preferences_settings: PreferencesSettings,
 ) -> gtk::MenuButton {
     let menu = gio::Menu::new();
     menu.append(Some("Preferences"), Some("app.preferences"));
@@ -53,6 +67,7 @@ pub fn build_preferences_menu(
     });
 
     let preferences_action = gio::SimpleAction::new("preferences", None);
+    let preferences_settings = Rc::new(RefCell::new(preferences_settings));
 
     preferences_action.connect_activate({
         let app = app.clone();
@@ -69,6 +84,7 @@ pub fn build_preferences_menu(
                 exit_sender.clone(),
                 audio_cache_ttl_sender.clone(),
                 &ui_event_sender,
+                &preferences_settings,
             );
         }
     });
@@ -135,6 +151,7 @@ fn show_preferences_dialog(
     exit_sender: ExitSender,
     audio_cache_ttl_sender: mpsc::UnboundedSender<u32>,
     ui_event_sender: &UiEventSender,
+    settings: &SharedSettings,
 ) {
     let dialog = adw::PreferencesDialog::new();
 
@@ -145,6 +162,7 @@ fn show_preferences_dialog(
         exit_sender,
         audio_cache_ttl_sender,
         ui_event_sender,
+        settings,
     ));
     dialog.present(app.active_window().as_ref());
 }
@@ -156,27 +174,25 @@ fn preferences_page(
     exit_sender: ExitSender,
     audio_cache_ttl_sender: mpsc::UnboundedSender<u32>,
     ui_event_sender: &UiEventSender,
+    settings: &SharedSettings,
 ) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::new();
     page.set_title("Preferences");
-
-    let Ok(configuration) = block_on(database.get_configuration()) else {
-        return page;
-    };
 
     page.add(&cache_group(
         app,
         &controls,
         audio_cache_ttl_sender,
-        &configuration,
+        settings,
+        ui_event_sender,
     ));
 
-    page.add(&audio_group(controls.clone(), &configuration));
+    page.add(&audio_group(controls.clone(), settings, ui_event_sender));
 
-    page.add(&queue_group(controls, &configuration));
+    page.add(&queue_group(controls, settings, ui_event_sender));
 
     page.add(&shared_playback_group(
-        &configuration,
+        settings,
         ui_event_sender,
         database.clone(),
     ));
@@ -185,16 +201,39 @@ fn preferences_page(
     page
 }
 
+/// Applies an edit to the settings held for this session and writes just what it changed to the
+/// config file; a failed write is shown as a toast, and the edit stays in effect either way.
+fn save_edit(
+    settings: &SharedSettings,
+    ui_event_sender: &UiEventSender,
+    edit: impl FnOnce(&mut Config),
+) {
+    let mut settings = settings.borrow_mut();
+
+    let mut edited = settings.config.clone();
+    edit(&mut edited);
+
+    let changed = changed_settings(&settings.config, &edited);
+    settings.config = edited;
+
+    if let Some(warning) = save_settings(settings.config_path.as_deref(), &changed)
+        && let Err(error) = ui_event_sender.send(crate::UiEvent::Toast(warning))
+    {
+        tracing::error!("Error sending UI event: {error}");
+    }
+}
+
 fn cache_group(
     app: &adw::Application,
     controls: &Controls,
     audio_cache_ttl_sender: mpsc::UnboundedSender<u32>,
-    configuration: &Configuration,
+    settings: &SharedSettings,
+    ui_event_sender: &UiEventSender,
 ) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
     group.set_title("Cache");
 
-    let initial_cache_dir = configuration.cache_directory.clone();
+    let initial_cache_dir = settings.borrow().config.cache_directory.clone();
 
     let row = adw::ActionRow::new();
     row.set_title("Cache directory");
@@ -215,6 +254,10 @@ fn cache_group(
             initial_cache_dir,
             #[strong]
             controls,
+            #[strong]
+            settings,
+            #[strong]
+            ui_event_sender,
             move |_| {
                 let file_dialog = gtk::FileDialog::builder()
                     .title("Select cache directory")
@@ -232,12 +275,20 @@ fn cache_group(
                         row,
                         #[strong]
                         controls,
+                        #[strong]
+                        settings,
+                        #[strong]
+                        ui_event_sender,
                         move |result| {
                             if let Ok(folder) = result
                                 && let Some(path) = folder.path()
                             {
                                 row.set_subtitle(&path.display().to_string());
-                                controls.set_audio_cache_directory(path);
+                                controls.set_audio_cache_directory(path.clone());
+
+                                save_edit(&settings, &ui_event_sender, |config| {
+                                    config.cache_directory = path;
+                                });
                             }
                         }
                     ),
@@ -247,21 +298,26 @@ fn cache_group(
     });
 
     group.add(&row);
-    group.add(&cache_ttl_row(audio_cache_ttl_sender, configuration));
+    group.add(&cache_ttl_row(
+        audio_cache_ttl_sender,
+        settings,
+        ui_event_sender,
+    ));
 
     group
 }
 
 fn cache_ttl_row(
     audio_cache_ttl_sender: mpsc::UnboundedSender<u32>,
-    configuration: &Configuration,
+    settings: &SharedSettings,
+    ui_event_sender: &UiEventSender,
 ) -> adw::ComboRow {
     let row = adw::ComboRow::new();
     row.set_title("Cache time to live");
 
     let mut options = vec!["Disabled", "1 hour", "1 month", "3 months"];
 
-    let ttl = configuration.cache_ttl_hours;
+    let ttl = settings.borrow().config.cache_ttl_hours;
 
     // 1 month = 720 hours
     // 3 moths = 2160 hours
@@ -283,24 +339,40 @@ fn cache_ttl_row(
     row.set_model(Some(&model));
     row.set_selected(selected);
 
-    row.connect_selected_notify(move |r| {
-        let hours = match r.selected() {
-            1 => 1,
-            2 => 720,
-            3 => 2160,
-            _ => 0,
-        };
-        _ = audio_cache_ttl_sender.send(hours);
+    row.connect_selected_notify({
+        let settings = settings.clone();
+        let ui_event_sender = ui_event_sender.clone();
+
+        move |r| {
+            let hours = match r.selected() {
+                0 => 0,
+                1 => 1,
+                2 => 720,
+                3 => 2160,
+                // "Other" is the custom value already in use, so there is nothing to change.
+                _ => return,
+            };
+
+            _ = audio_cache_ttl_sender.send(hours);
+
+            save_edit(&settings, &ui_event_sender, |config| {
+                config.cache_ttl_hours = hours;
+            });
+        }
     });
 
     row
 }
 
-fn audio_group(controls: Controls, configuration: &Configuration) -> adw::PreferencesGroup {
+fn audio_group(
+    controls: Controls,
+    settings: &SharedSettings,
+    ui_event_sender: &UiEventSender,
+) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
     group.set_title("Audio");
 
-    let initial_selected = match configuration.max_audio_quality {
+    let initial_selected = match settings.borrow().config.max_audio_quality {
         AudioQuality::Mp3 => 0,
         AudioQuality::CD => 1,
         AudioQuality::HIFI96 => 2,
@@ -322,6 +394,9 @@ fn audio_group(controls: Controls, configuration: &Configuration) -> adw::Prefer
 
     quality.connect_selected_notify({
         let controls = controls.clone();
+        let settings = settings.clone();
+        let ui_event_sender = ui_event_sender.clone();
+
         move |r| {
             let value = match r.selected() {
                 0 => AudioQuality::Mp3,
@@ -330,6 +405,10 @@ fn audio_group(controls: Controls, configuration: &Configuration) -> adw::Prefer
                 _ => AudioQuality::HIFI192,
             };
             controls.set_audio_max_quality(value);
+
+            save_edit(&settings, &ui_event_sender, |config| {
+                config.max_audio_quality = value;
+            });
         }
     });
 
@@ -337,12 +416,21 @@ fn audio_group(controls: Controls, configuration: &Configuration) -> adw::Prefer
 
     let file_based_streaming = adw::SwitchRow::new();
     file_based_streaming.set_title("Use file based streaming");
-    file_based_streaming.set_active(configuration.use_file_based_streaming);
+    file_based_streaming.set_active(settings.borrow().config.use_file_based_streaming);
 
     file_based_streaming.connect_active_notify({
         let controls = controls;
+        let settings = settings.clone();
+        let ui_event_sender = ui_event_sender.clone();
+
         move |row| {
-            controls.set_use_file_based_streaming(row.is_active());
+            let use_file_based_streaming = row.is_active();
+
+            controls.set_use_file_based_streaming(use_file_based_streaming);
+
+            save_edit(&settings, &ui_event_sender, |config| {
+                config.use_file_based_streaming = use_file_based_streaming;
+            });
         }
     });
 
@@ -350,19 +438,56 @@ fn audio_group(controls: Controls, configuration: &Configuration) -> adw::Prefer
     group
 }
 
-fn queue_group(controls: Controls, configuration: &Configuration) -> adw::PreferencesGroup {
+fn queue_group(
+    controls: Controls,
+    settings: &SharedSettings,
+    ui_event_sender: &UiEventSender,
+) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
     group.set_title("Queue");
 
     let auto_play = adw::SwitchRow::new();
     auto_play.set_title("Add similar tracks to empty queue");
-    auto_play.set_active(configuration.auto_play);
+    auto_play.set_active(settings.borrow().config.auto_play);
 
-    auto_play.connect_active_notify(move |row| {
-        controls.set_auto_play(row.is_active());
+    auto_play.connect_active_notify({
+        let controls = controls.clone();
+        let settings = settings.clone();
+        let ui_event_sender = ui_event_sender.clone();
+
+        move |row| {
+            let enable = row.is_active();
+
+            controls.set_auto_play(enable);
+
+            save_edit(&settings, &ui_event_sender, |config| {
+                config.auto_play = enable;
+            });
+        }
     });
 
     group.add(&auto_play);
+
+    let play_only_selected_track = adw::SwitchRow::new();
+    play_only_selected_track.set_title("Play only the selected track");
+    play_only_selected_track.set_active(settings.borrow().config.play_only_selected_track);
+
+    play_only_selected_track.connect_active_notify({
+        let settings = settings.clone();
+        let ui_event_sender = ui_event_sender.clone();
+
+        move |row| {
+            let enable = row.is_active();
+
+            controls.set_play_only_selected_track(enable);
+
+            save_edit(&settings, &ui_event_sender, |config| {
+                config.play_only_selected_track = enable;
+            });
+        }
+    });
+
+    group.add(&play_only_selected_track);
     group
 }
 
@@ -389,7 +514,7 @@ fn logout_group(exit_sender: ExitSender, database: Arc<Database>) -> adw::Prefer
 }
 
 fn shared_playback_group(
-    configuration: &Configuration,
+    settings: &SharedSettings,
     ui_event_sender: &UiEventSender,
     database: Arc<Database>,
 ) -> adw::PreferencesGroup {
@@ -416,6 +541,22 @@ fn shared_playback_group(
     /*
      * Shared playback type.
      */
+
+    let (initial_mode, initial_device_name, initial_server_url, initial_password) = {
+        let settings = settings.borrow();
+
+        (
+            settings.config.shared_playback.mode,
+            settings.config.shared_playback.device_name.clone(),
+            settings
+                .config
+                .shared_playback
+                .disconnect_server_url
+                .clone()
+                .unwrap_or_default(),
+            settings.disconnect_password.clone().unwrap_or_default(),
+        )
+    };
 
     let playback_type_row = adw::ActionRow::new();
     playback_type_row.set_title("Shared playback type");
@@ -444,12 +585,10 @@ fn shared_playback_group(
     playback_type.add(connect_toggle);
     playback_type.add(disconnect_toggle);
 
-    let initial_type = if configuration.enable_connect {
-        "connect"
-    } else if configuration.enable_disconnect {
-        "disconnect"
-    } else {
-        "disabled"
+    let initial_type = match initial_mode {
+        SharedPlaybackMode::Connect => "connect",
+        SharedPlaybackMode::Disconnect => "disconnect",
+        SharedPlaybackMode::None => "disabled",
     };
 
     playback_type.set_active_name(Some(initial_type));
@@ -461,7 +600,7 @@ fn shared_playback_group(
 
     let connect_device_row = adw::EntryRow::new();
     connect_device_row.set_title("Device name");
-    connect_device_row.set_text(configuration.device_name.as_deref().unwrap_or_default());
+    connect_device_row.set_text(&initial_device_name);
 
     /*
      * Disconnect configuration.
@@ -469,25 +608,15 @@ fn shared_playback_group(
 
     let server_row = adw::EntryRow::new();
     server_row.set_title("Server URL");
-    server_row.set_text(
-        configuration
-            .disconnect_server_url
-            .as_deref()
-            .unwrap_or_default(),
-    );
+    server_row.set_text(&initial_server_url);
 
     let password_row = adw::PasswordEntryRow::new();
     password_row.set_title("Password");
-    password_row.set_text(
-        configuration
-            .disconnect_password
-            .as_deref()
-            .unwrap_or_default(),
-    );
+    password_row.set_text(&initial_password);
 
     let disconnect_device_row = adw::EntryRow::new();
     disconnect_device_row.set_title("Device name");
-    disconnect_device_row.set_text(configuration.device_name.as_deref().unwrap_or_default());
+    disconnect_device_row.set_text(&initial_device_name);
 
     /*
      * Save button.
@@ -505,19 +634,8 @@ fn shared_playback_group(
      * inactive implementation.
      */
 
-    let initial_connect_device_name = configuration.device_name.clone().unwrap_or_default();
-
-    let initial_server_url = configuration
-        .disconnect_server_url
-        .clone()
-        .unwrap_or_default();
-
-    let initial_password = configuration
-        .disconnect_password
-        .clone()
-        .unwrap_or_default();
-
-    let initial_disconnect_device_name = configuration.device_name.clone().unwrap_or_default();
+    let initial_connect_device_name = initial_device_name.clone();
+    let initial_disconnect_device_name = initial_device_name;
 
     let initial_config = match initial_type {
         "connect" => SharedPlaybackConfig::Connect(initial_connect_device_name.clone()),
@@ -693,21 +811,15 @@ fn shared_playback_group(
      */
 
     save.connect_activated({
-        let playback_type = playback_type.clone();
         let saved_state = saved_state.clone();
         let current_state = current_state.clone();
         let validate = validate.clone();
         let ui_event_sender = ui_event_sender.clone();
+        let settings = settings.clone();
 
         move |_| {
             let (config, connect_device_name, server_url, password, disconnect_device_name) =
                 current_state();
-
-            let active_name = playback_type.active_name();
-
-            let enable_connect = active_name.as_deref() == Some("connect");
-
-            let enable_disconnect = active_name.as_deref() == Some("disconnect");
 
             /*
              * Apply the new runtime configuration immediately.
@@ -721,7 +833,7 @@ fn shared_playback_group(
             }
 
             saved_state.borrow_mut().clone_from(&(
-                config,
+                config.clone(),
                 connect_device_name.clone(),
                 server_url.clone(),
                 password.clone(),
@@ -731,60 +843,49 @@ fn shared_playback_group(
             validate();
 
             /*
-             * Persist the configuration asynchronously.
+             * Write the mode, device name and server URL to the config file, and the
+             * password to the database.
              */
 
+            let (mode, device_name) = match &config {
+                SharedPlaybackConfig::Connect(device_name) => {
+                    (SharedPlaybackMode::Connect, Some(device_name.clone()))
+                }
+                SharedPlaybackConfig::Disconnect(disconnect) => (
+                    SharedPlaybackMode::Disconnect,
+                    Some(disconnect.device_name.clone()),
+                ),
+                SharedPlaybackConfig::None => (SharedPlaybackMode::None, None),
+            };
+
+            save_edit(&settings, &ui_event_sender, |config| {
+                config.shared_playback.mode = mode;
+                config.shared_playback.disconnect_server_url = Some(server_url.clone());
+
+                if let Some(device_name) = device_name {
+                    config.shared_playback.device_name = device_name;
+                }
+            });
+
+            let password = Some(password).filter(|password| !password.is_empty());
+
+            if password == settings.borrow().disconnect_password {
+                return;
+            }
+
+            let settings = settings.clone();
             let database = Arc::clone(&database);
+            let ui_event_sender = ui_event_sender.clone();
 
             glib::MainContext::default().spawn_local(async move {
-                /*
-                 * Preserve the values for both implementations, even when
-                 * they are not currently selected.
-                 */
+                match database.set_disconnect_password(password.as_deref()).await {
+                    Ok(()) => settings.borrow_mut().disconnect_password = password,
+                    Err(error) => {
+                        tracing::error!("Failed to save the disconnect password: {error}");
 
-                if let Err(error) = database.set_device_name(&connect_device_name).await {
-                    tracing::error!("Failed to save Connect device name: {error}");
-                    return;
-                }
-
-                if let Err(error) = database
-                    .set_disconnect_config(&server_url, &password, &disconnect_device_name)
-                    .await
-                {
-                    tracing::error!("Failed to save Disconnect configuration: {error}");
-                    return;
-                }
-
-                /*
-                 * Disable the inactive implementation before enabling the
-                 * selected implementation.
-                 */
-
-                if enable_connect {
-                    if let Err(error) = database.set_disconnect_enabled(false).await {
-                        tracing::error!("Failed to disable Disconnect: {error}");
-                        return;
-                    }
-
-                    if let Err(error) = database.set_connect_enabled(true).await {
-                        tracing::error!("Failed to enable Connect: {error}");
-                    }
-                } else if enable_disconnect {
-                    if let Err(error) = database.set_connect_enabled(false).await {
-                        tracing::error!("Failed to disable Connect: {error}");
-                        return;
-                    }
-
-                    if let Err(error) = database.set_disconnect_enabled(true).await {
-                        tracing::error!("Failed to enable Disconnect: {error}");
-                    }
-                } else {
-                    if let Err(error) = database.set_connect_enabled(false).await {
-                        tracing::error!("Failed to disable Connect: {error}");
-                    }
-
-                    if let Err(error) = database.set_disconnect_enabled(false).await {
-                        tracing::error!("Failed to disable Disconnect: {error}");
+                        _ = ui_event_sender.send(crate::UiEvent::Toast(format!(
+                            "Unable to save the disconnect password: {error}"
+                        )));
                     }
                 }
             });

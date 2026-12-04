@@ -1,0 +1,30 @@
+# qobine configuration
+# Lines starting with '#' show the default value. Remove the '#' to change a setting.
+# Command line flags override these values for a single run.
+# Changes made here need a restart.
+
+# Highest quality to stream: mp3 | cd | hifi96 | hifi192
+# Connect controllers can change this while running; that change is not saved.
+# max_audio_quality = "hifi192"
+
+# Use the file based streaming endpoint (less CPU intensive)
+# use_file_based_streaming = false
+
+# Where cached audio is stored
+# cache_directory = {default_cache_directory}
+
+# Hours before cached audio is deleted. 0 disables cleanup.
+# cache_ttl_hours = 1
+
+# Add similar tracks when the queue runs out
+# auto_play = false
+
+# Pressing Enter on a track plays only that track instead of the rest of the list
+# play_only_selected_track = false
+
+[shared_playback]
+# mode = "none"                  # none | connect | disconnect
+# device_name = "qobine"
+# disconnect_server_url = ""
+# The disconnect password is stored in the app database, set it from preferences
+# or with --disconnect-password / QOBINE_DISCONNECT_PASSWORD.
