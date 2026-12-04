@@ -447,7 +447,7 @@ fn queue_group(
     group.set_title("Queue");
 
     let auto_play = adw::SwitchRow::new();
-    auto_play.set_title("Add similar tracks to empty queue (this session)");
+    auto_play.set_title("Add similar tracks to empty queue");
     auto_play.set_active(settings.borrow().config.auto_play);
 
     auto_play.connect_active_notify({
@@ -460,7 +460,6 @@ fn queue_group(
 
             controls.set_auto_play(enable);
 
-            // Kept so the dialog shows it again when reopened; session-only, so nothing is written.
             save_edit(&settings, &ui_event_sender, |config| {
                 config.auto_play = enable;
             });
@@ -470,7 +469,7 @@ fn queue_group(
     group.add(&auto_play);
 
     let play_only_selected_track = adw::SwitchRow::new();
-    play_only_selected_track.set_title("Play only the selected track (this session)");
+    play_only_selected_track.set_title("Play only the selected track");
     play_only_selected_track.set_active(settings.borrow().config.play_only_selected_track);
 
     play_only_selected_track.connect_active_notify({

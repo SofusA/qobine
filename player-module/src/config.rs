@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use clap::ValueEnum;
@@ -19,6 +20,10 @@ const CACHE_DIRECTORY_PLACEHOLDER: &str = "{default_cache_directory}";
 
 /// The table holding the shared playback keys.
 const SHARED_PLAYBACK_SECTION: &str = "shared_playback";
+
+/// Held while the file is read, changed and written, so the player and the preferences screens
+/// saving at the same time can't drop each other's change.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// User preferences read from the configuration file; keys missing from the file take the
 /// defaults below.
@@ -84,9 +89,7 @@ pub struct LoadedConfig {
     pub warnings: Vec<String>,
 }
 
-/// A value to write to the file. Preferences never save the session-only `AutoPlay` and
-/// `PlayOnlySelectedTrack`, see [`changed_settings`]; they are only written when a new file is
-/// generated with starting values.
+/// A value to write to the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
     MaxAudioQuality(AudioQuality),
@@ -259,8 +262,7 @@ pub fn audio_quality_name(quality: AudioQuality) -> String {
 /// The settings that differ between what was last saved and what the user has edited, ready to
 /// be written to the config file.
 ///
-/// Session-only settings (`auto_play`, `play_only_selected_track`) are never included, and an
-/// empty Disconnect server URL becomes `DisconnectServerUrl(None)` so the key is removed.
+/// An empty Disconnect server URL becomes `DisconnectServerUrl(None)` so the key is removed.
 #[must_use]
 pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
     let mut settings = Vec::new();
@@ -281,6 +283,16 @@ pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
 
     if edited.cache_ttl_hours != saved.cache_ttl_hours {
         settings.push(Setting::CacheTtlHours(edited.cache_ttl_hours));
+    }
+
+    if edited.auto_play != saved.auto_play {
+        settings.push(Setting::AutoPlay(edited.auto_play));
+    }
+
+    if edited.play_only_selected_track != saved.play_only_selected_track {
+        settings.push(Setting::PlayOnlySelectedTrack(
+            edited.play_only_selected_track,
+        ));
     }
 
     if edited.shared_playback.mode != saved.shared_playback.mode {
@@ -315,6 +327,10 @@ pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
 /// again right before writing so hand edits are kept, and a missing file starts from the default
 /// file. A file that is unreadable or not valid TOML is refused and left untouched.
 pub fn save(path: &Path, settings: &[Setting]) -> AppResult<()> {
+    let _guard = SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => default_file(),
@@ -330,18 +346,7 @@ pub fn save(path: &Path, settings: &[Setting]) -> AppResult<()> {
 /// file with every value that differs from the defaults made live. An existing file is
 /// overwritten without being checked, so callers only use it for a missing one.
 pub fn write_default(path: &Path, config: &Config) -> AppResult<()> {
-    let defaults = Config::default();
-    let mut settings = changed_settings(&defaults, config);
-
-    if config.auto_play != defaults.auto_play {
-        settings.push(Setting::AutoPlay(config.auto_play));
-    }
-
-    if config.play_only_selected_track != defaults.play_only_selected_track {
-        settings.push(Setting::PlayOnlySelectedTrack(
-            config.play_only_selected_track,
-        ));
-    }
+    let settings = changed_settings(&Config::default(), config);
 
     let text = apply_settings(&default_file(), &settings).map_err(|reason| broken(path, reason))?;
 
@@ -976,16 +981,10 @@ cache_ttl_hours = 3
     }
 
     #[test]
-    fn unchanged_and_session_only_settings_give_nothing_to_save() {
+    fn unchanged_settings_give_nothing_to_save() {
         let saved = Config::default();
-        let edited = Config {
-            auto_play: true,
-            play_only_selected_track: true,
-            ..Config::default()
-        };
 
         assert_eq!(changed_settings(&saved, &saved), Vec::new());
-        assert_eq!(changed_settings(&saved, &edited), Vec::new());
     }
 
     #[test]
@@ -1006,6 +1005,8 @@ cache_ttl_hours = 3
                 Setting::UseFileBasedStreaming(false),
                 Setting::CacheDirectory(Config::default().cache_directory),
                 Setting::CacheTtlHours(1),
+                Setting::AutoPlay(false),
+                Setting::PlayOnlySelectedTrack(false),
                 Setting::SharedPlaybackMode(SharedPlaybackMode::None),
                 Setting::DeviceName("qobine".to_string()),
                 Setting::DisconnectServerUrl(None),

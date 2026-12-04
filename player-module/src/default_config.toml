@@ -16,11 +16,10 @@
 # Hours before cached audio is deleted. 0 disables cleanup.
 # cache_ttl_hours = 1
 
-# Add similar tracks when the queue runs out (starting value; toggles last for the session)
+# Add similar tracks when the queue runs out
 # auto_play = false
 
 # Pressing Enter on a track plays only that track instead of the rest of the list
-# (starting value; toggles last for the session)
 # play_only_selected_track = false
 
 [shared_playback]

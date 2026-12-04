@@ -432,7 +432,7 @@ impl PreferencesState {
         let paragraph = Paragraph::new(format!("[ {value} ]")).style(style).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Add similar tracks to empty queue (this session)"),
+                .title("Add similar tracks to empty queue"),
         );
 
         frame.render_widget(paragraph, area);
@@ -457,7 +457,7 @@ impl PreferencesState {
         let paragraph = Paragraph::new(format!("[ {value} ]")).style(style).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Play only the selected track (this session)"),
+                .title("Play only the selected track"),
         );
 
         frame.render_widget(paragraph, area);
@@ -906,10 +906,6 @@ impl PreferencesState {
 
         if let Some(warning) = save_settings(self.config_path.as_deref(), &settings) {
             notifications.push(Notification::Warning(warning));
-
-            // Session-only, so there is nothing to retry for it.
-            self.saved.auto_play = edited.auto_play;
-            self.saved.play_only_selected_track = edited.play_only_selected_track;
         } else {
             self.saved = edited;
         }
@@ -1087,6 +1083,7 @@ const fn previous_audio_quality(current: AudioQuality) -> AudioQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use player_module::config::Setting;
 
     fn state_with(config: Config, password: Option<String>) -> PreferencesState {
         let (exit_sender, _) = tokio::sync::broadcast::channel(1);
@@ -1148,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn toggling_play_only_selected_track_is_unsaved_but_never_a_setting() {
+    fn toggling_play_only_selected_track_is_saved() {
         let mut state = state_with(Config::default(), None);
         state.pane = PreferencesPane::Content;
         state.field = PreferenceFocus::PlayOnlySelectedTrack;
@@ -1159,6 +1156,9 @@ mod tests {
 
         assert!(edited.play_only_selected_track);
         assert!(state.has_unsaved_changes());
-        assert_eq!(changed_settings(&state.saved, &edited).len(), 0);
+        assert_eq!(
+            changed_settings(&state.saved, &edited),
+            [Setting::PlayOnlySelectedTrack(true)]
+        );
     }
 }

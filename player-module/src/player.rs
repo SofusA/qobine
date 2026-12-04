@@ -22,6 +22,7 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use crate::{
     AppResult,
     client::StreamClient,
+    config::{self, Setting},
     database::Database,
     downloader::{DownloadResult, Downloader},
     error::PlayerError,
@@ -350,7 +351,13 @@ impl Player {
     }
 
     fn set_auto_play(&self, enable: bool) -> AppResult<()> {
+        let changed = *self.auto_play.borrow() != enable;
         self.auto_play.send(enable)?;
+
+        if changed {
+            save_to_config(Setting::AutoPlay(enable));
+        }
+
         Ok(())
     }
 
@@ -979,7 +986,12 @@ impl Player {
             }
             ControlCommand::StreamingConfiguration { configuration } => match configuration {
                 StreamingConfiguration::SetMaxAudioQuality { new_quality } => {
+                    let changed = self.client.max_audio_quality().await != new_quality;
                     self.client.set_max_audio_quality(new_quality).await;
+
+                    if changed {
+                        save_to_config(Setting::MaxAudioQuality(new_quality));
+                    }
                 }
                 StreamingConfiguration::SetAudioCacheDirectory { new_directory } => {
                     let new_directory = expand_tilde(&new_directory);
@@ -1157,6 +1169,18 @@ fn tracks_to_queue_items(tracks: Vec<Track>) -> Vec<QueueItem> {
 }
 
 #[allow(clippy::unwrap_used)]
+/// Saves a change made while playing, from any source, so it is the value on the next start. A
+/// failed save is logged and the change still applies.
+fn save_to_config(setting: Setting) {
+    let Some(path) = config::config_path() else {
+        return;
+    };
+
+    if let Err(error) = config::save(&path, &[setting]) {
+        tracing::warn!("{error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
