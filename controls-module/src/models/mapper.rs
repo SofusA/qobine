@@ -155,6 +155,8 @@ fn sanitize_html(source: Option<String>) -> Option<String> {
         return None;
     }
 
+    let source = source.replace("&copy", "©");
+
     let mut data = String::new();
     let mut tag = String::new();
     let mut inside = false;
