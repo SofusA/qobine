@@ -2344,6 +2344,7 @@ dependencies = [
  "mpris-module",
  "num-traits",
  "player-module",
+ "reqwest 0.12.28",
  "shared-playback-module",
  "tokio",
  "tracing",

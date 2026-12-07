@@ -37,21 +37,31 @@ pub mod queue;
 pub mod search_page;
 
 pub fn set_picture_from_url(url: Option<&str>, picture: &gtk::Picture) {
-    let Some(url) = url else {
+    let Some(url) = url.map(str::to_owned) else {
         return;
     };
 
-    let file = gio::File::for_uri(url);
     let picture = picture.clone();
 
-    file.load_bytes_async(gio::Cancellable::NONE, move |result| match result {
-        Ok((bytes, _)) => {
-            if let Ok(texture) = gdk::Texture::from_bytes(&bytes) {
-                picture.set_paintable(Some(&texture));
-            }
+    glib::spawn_future_local(async move {
+        let result = async {
+            let response = reqwest::get(url).await?.error_for_status()?;
+            response.bytes().await
         }
-        Err(err) => {
-            tracing::error!("Failed to load image: {err}");
+        .await;
+
+        match result {
+            Ok(bytes) => {
+                let bytes = glib::Bytes::from_owned(bytes.to_vec());
+
+                match gdk::Texture::from_bytes(&bytes) {
+                    Ok(texture) => picture.set_paintable(Some(&texture)),
+                    Err(err) => tracing::error!("Failed to decode image: {err}"),
+                }
+            }
+            Err(err) => {
+                tracing::error!("Failed to download image: {err}");
+            }
         }
     });
 }
