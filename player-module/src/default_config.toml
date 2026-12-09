@@ -19,9 +19,6 @@
 # Add similar tracks when the queue runs out
 # auto_play = false
 
-# Pressing Enter on a track plays only that track instead of the rest of the list
-# play_only_selected_track = false
-
 [shared_playback]
 # mode = "none"                  # none | connect | disconnect
 # device_name = "qobine"

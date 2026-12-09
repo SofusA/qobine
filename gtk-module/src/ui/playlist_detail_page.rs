@@ -182,7 +182,7 @@ impl PlaylistDetailPage {
         let scaffold = build_detail_scaffold(&header.header_section, {
             let controls = controls.clone();
             move |index| {
-                controls.play_playlist_track(playlist_id, index);
+                controls.play_playlist(playlist_id, index, false);
             }
         });
 

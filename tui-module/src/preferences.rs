@@ -135,7 +135,6 @@ enum PreferenceFocus {
     AudioQuality,
     FileBasedStreaming,
     AutoPlay,
-    PlayOnlySelectedTrack,
     SharedPlaybackMode,
     ConnectDeviceName,
     DisconnectServerUrl,
@@ -162,7 +161,6 @@ pub struct PreferencesState {
     audio_quality: AudioQuality,
     use_file_based_streaming: bool,
     auto_play: bool,
-    play_only_selected_track: bool,
 
     shared_playback_mode: SharedPlaybackMode,
     connect_device_name: Input,
@@ -184,7 +182,6 @@ impl PreferencesState {
         let audio_quality = config.max_audio_quality;
         let use_file_based_streaming = config.use_file_based_streaming;
         let auto_play = config.auto_play;
-        let play_only_selected_track = config.play_only_selected_track;
 
         let shared_playback_mode = SharedPlaybackMode::from(config.shared_playback.mode);
         let device_name_value = config.shared_playback.device_name.clone();
@@ -208,7 +205,6 @@ impl PreferencesState {
             audio_quality,
             use_file_based_streaming,
             auto_play,
-            play_only_selected_track,
             shared_playback_mode,
             connect_device_name: Input::default().with_value(device_name_value.clone()),
             disconnect_server_url: Input::default().with_value(disconnect_server_url_value),
@@ -278,14 +274,7 @@ impl PreferencesState {
     }
 
     fn render_audio(&self, frame: &mut Frame, area: Rect) {
-        let [
-            quality_area,
-            file_based_area,
-            auto_play_area,
-            play_only_area,
-            _excess,
-        ] = Layout::vertical([
-            Constraint::Length(3),
+        let [quality_area, file_based_area, auto_play_area, _excess] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
@@ -296,7 +285,6 @@ impl PreferencesState {
         self.render_audio_quality(frame, quality_area);
         self.render_file_based_streaming(frame, file_based_area);
         self.render_auto_play(frame, auto_play_area);
-        self.render_play_only_selected_track(frame, play_only_area);
     }
 
     fn render_cache_directory(&mut self, frame: &mut Frame, area: Rect) {
@@ -433,31 +421,6 @@ impl PreferencesState {
             Block::default()
                 .borders(Borders::ALL)
                 .title("Add similar tracks to empty queue"),
-        );
-
-        frame.render_widget(paragraph, area);
-    }
-
-    fn render_play_only_selected_track(&self, frame: &mut Frame, area: Rect) {
-        let focused = self.pane == PreferencesPane::Content
-            && self.field == PreferenceFocus::PlayOnlySelectedTrack;
-
-        let style = if focused {
-            HIGHLIGHT_TEXT_STYLE
-        } else {
-            Style::default()
-        };
-
-        let value = if self.play_only_selected_track {
-            "enabled"
-        } else {
-            "disabled"
-        };
-
-        let paragraph = Paragraph::new(format!("[ {value} ]")).style(style).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Play only the selected track"),
         );
 
         frame.render_widget(paragraph, area);
@@ -686,10 +649,6 @@ impl PreferencesState {
                 self.auto_play = !self.auto_play;
             }
 
-            PreferenceFocus::PlayOnlySelectedTrack => {
-                self.play_only_selected_track = !self.play_only_selected_track;
-            }
-
             PreferenceFocus::SharedPlaybackMode => {
                 self.shared_playback_mode = self.shared_playback_mode.previous();
                 self.editing = false;
@@ -716,10 +675,6 @@ impl PreferencesState {
 
             PreferenceFocus::AutoPlay => {
                 self.auto_play = !self.auto_play;
-            }
-
-            PreferenceFocus::PlayOnlySelectedTrack => {
-                self.play_only_selected_track = !self.play_only_selected_track;
             }
 
             PreferenceFocus::SharedPlaybackMode => {
@@ -754,7 +709,6 @@ impl PreferencesState {
             PreferencesTab::Audio => match self.field {
                 PreferenceFocus::AudioQuality => PreferenceFocus::FileBasedStreaming,
                 PreferenceFocus::FileBasedStreaming => PreferenceFocus::AutoPlay,
-                PreferenceFocus::AutoPlay => PreferenceFocus::PlayOnlySelectedTrack,
                 _ => PreferenceFocus::AudioQuality,
             },
 
@@ -788,9 +742,8 @@ impl PreferencesState {
             },
 
             PreferencesTab::Audio => match self.field {
-                PreferenceFocus::AudioQuality => PreferenceFocus::PlayOnlySelectedTrack,
+                PreferenceFocus::AudioQuality => PreferenceFocus::AutoPlay,
                 PreferenceFocus::FileBasedStreaming => PreferenceFocus::AudioQuality,
-                PreferenceFocus::PlayOnlySelectedTrack => PreferenceFocus::AutoPlay,
                 _ => PreferenceFocus::FileBasedStreaming,
             },
 
@@ -892,7 +845,6 @@ impl PreferencesState {
         controls.set_audio_max_quality(edited.max_audio_quality);
         controls.set_use_file_based_streaming(edited.use_file_based_streaming);
         controls.set_auto_play(edited.auto_play);
-        controls.set_play_only_selected_track(edited.play_only_selected_track);
 
         let shared_playback_config = self.shared_playback_config();
 
@@ -968,7 +920,6 @@ impl PreferencesState {
             },
             cache_ttl_hours: self.parse_cache_ttl(),
             auto_play: self.auto_play,
-            play_only_selected_track: self.play_only_selected_track,
             shared_playback: SharedPlayback {
                 mode,
                 device_name,
@@ -981,8 +932,6 @@ impl PreferencesState {
         let edited = self.edited_config();
 
         !changed_settings(&self.saved, &edited).is_empty()
-            || edited.auto_play != self.saved.auto_play
-            || edited.play_only_selected_track != self.saved.play_only_selected_track
             || trimmed_optional_value(&self.disconnect_password) != self.saved_disconnect_password
     }
 
@@ -1083,7 +1032,6 @@ const fn previous_audio_quality(current: AudioQuality) -> AudioQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use player_module::config::Setting;
 
     fn state_with(config: Config, password: Option<String>) -> PreferencesState {
         let (exit_sender, _) = tokio::sync::broadcast::channel(1);
@@ -1142,23 +1090,5 @@ mod tests {
         let state = state_with(config, None);
 
         assert!(!state.has_unsaved_changes());
-    }
-
-    #[test]
-    fn toggling_play_only_selected_track_is_saved() {
-        let mut state = state_with(Config::default(), None);
-        state.pane = PreferencesPane::Content;
-        state.field = PreferenceFocus::PlayOnlySelectedTrack;
-
-        state.handle_right();
-
-        let edited = state.edited_config();
-
-        assert!(edited.play_only_selected_track);
-        assert!(state.has_unsaved_changes());
-        assert_eq!(
-            changed_settings(&state.saved, &edited),
-            [Setting::PlayOnlySelectedTrack(true)]
-        );
     }
 }

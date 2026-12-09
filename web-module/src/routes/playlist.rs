@@ -215,7 +215,7 @@ async fn play_track(
     State(state): State<Arc<AppState>>,
     Path((id, track_position)): Path<(u32, usize)>,
 ) -> impl IntoResponse {
-    state.controls.play_playlist_track(id, track_position);
+    state.controls.play_playlist(id, track_position, false);
 }
 
 async fn play(State(state): State<Arc<AppState>>, Path(id): Path<u32>) -> impl IntoResponse {

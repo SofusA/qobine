@@ -122,7 +122,7 @@ impl FavoriteTracksPage {
                 if idx >= 0
                     && let Ok(idx) = usize::try_from(idx)
                 {
-                    controls.play_selected_track(&tracks.borrow(), idx);
+                    controls.play_tracks(&tracks.borrow(), false, idx);
                 }
             }
         });

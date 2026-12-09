@@ -40,7 +40,6 @@ pub struct Config {
     /// Hours before cached audio is cleaned up; `0` disables cleanup.
     pub cache_ttl_hours: u32,
     pub auto_play: bool,
-    pub play_only_selected_track: bool,
     /// Read from the `[shared_playback]` table separately, so a bad value there leaves the rest
     /// intact.
     #[serde(skip)]
@@ -97,7 +96,6 @@ pub enum Setting {
     CacheDirectory(PathBuf),
     CacheTtlHours(u32),
     AutoPlay(bool),
-    PlayOnlySelectedTrack(bool),
     SharedPlaybackMode(SharedPlaybackMode),
     DeviceName(String),
     /// `None` removes the key, since a blank or absent URL means it is not set.
@@ -112,8 +110,7 @@ impl Setting {
             | Self::UseFileBasedStreaming(_)
             | Self::CacheDirectory(_)
             | Self::CacheTtlHours(_)
-            | Self::AutoPlay(_)
-            | Self::PlayOnlySelectedTrack(_) => None,
+            | Self::AutoPlay(_) => None,
             Self::SharedPlaybackMode(_) | Self::DeviceName(_) | Self::DisconnectServerUrl(_) => {
                 Some(SHARED_PLAYBACK_SECTION)
             }
@@ -127,7 +124,6 @@ impl Setting {
             Self::CacheDirectory(_) => "cache_directory",
             Self::CacheTtlHours(_) => "cache_ttl_hours",
             Self::AutoPlay(_) => "auto_play",
-            Self::PlayOnlySelectedTrack(_) => "play_only_selected_track",
             Self::SharedPlaybackMode(_) => "mode",
             Self::DeviceName(_) => "device_name",
             Self::DisconnectServerUrl(_) => "disconnect_server_url",
@@ -138,9 +134,9 @@ impl Setting {
     fn value(&self) -> Option<toml_edit::Value> {
         match self {
             Self::MaxAudioQuality(quality) => Some(audio_quality_name(*quality).into()),
-            Self::UseFileBasedStreaming(enabled)
-            | Self::AutoPlay(enabled)
-            | Self::PlayOnlySelectedTrack(enabled) => Some((*enabled).into()),
+            Self::UseFileBasedStreaming(enabled) | Self::AutoPlay(enabled) => {
+                Some((*enabled).into())
+            }
             Self::CacheDirectory(path) => Some(path.to_string_lossy().into_owned().into()),
             Self::CacheTtlHours(hours) => Some(i64::from(*hours).into()),
             Self::SharedPlaybackMode(mode) => Some(mode_name(*mode).into()),
@@ -158,7 +154,6 @@ impl Default for Config {
             cache_directory: std::env::temp_dir().join("qobine-cache"),
             cache_ttl_hours: 1,
             auto_play: false,
-            play_only_selected_track: false,
             shared_playback: SharedPlayback::default(),
         }
     }
@@ -287,12 +282,6 @@ pub fn changed_settings(saved: &Config, edited: &Config) -> Vec<Setting> {
 
     if edited.auto_play != saved.auto_play {
         settings.push(Setting::AutoPlay(edited.auto_play));
-    }
-
-    if edited.play_only_selected_track != saved.play_only_selected_track {
-        settings.push(Setting::PlayOnlySelectedTrack(
-            edited.play_only_selected_track,
-        ));
     }
 
     if edited.shared_playback.mode != saved.shared_playback.mode {
@@ -674,7 +663,6 @@ mod tests {
             cache_directory: PathBuf::from("C:\\music\\cache"),
             cache_ttl_hours: 5,
             auto_play: true,
-            play_only_selected_track: true,
             shared_playback: SharedPlayback {
                 mode: SharedPlaybackMode::Disconnect,
                 device_name: "kit\"chen".to_string(),
@@ -704,7 +692,6 @@ use_file_based_streaming = true
 cache_directory = "/var/cache/qobine"
 cache_ttl_hours = 5
 auto_play = true
-play_only_selected_track = true
 
 [shared_playback]
 mode = "disconnect"
@@ -1006,7 +993,6 @@ cache_ttl_hours = 3
                 Setting::CacheDirectory(Config::default().cache_directory),
                 Setting::CacheTtlHours(1),
                 Setting::AutoPlay(false),
-                Setting::PlayOnlySelectedTrack(false),
                 Setting::SharedPlaybackMode(SharedPlaybackMode::None),
                 Setting::DeviceName("qobine".to_string()),
                 Setting::DisconnectServerUrl(None),

@@ -80,7 +80,6 @@ pub struct Player {
     active_rx: Receiver<bool>,
     auto_play: Sender<bool>,
     auto_play_rx: Receiver<bool>,
-    play_only_selected_track: bool,
     reports: StreamReporter,
 }
 
@@ -90,7 +89,6 @@ impl Player {
         client: Arc<StreamClient>,
         volume: f32,
         enable_auto_play: bool,
-        play_only_selected_track: bool,
         broadcast: Arc<NotificationBroadcast>,
         audio_cache_directory: &Path,
         database: Arc<Database>,
@@ -141,7 +139,6 @@ impl Player {
             active_rx,
             auto_play,
             auto_play_rx,
-            play_only_selected_track,
             reports,
         })
     }
@@ -359,10 +356,6 @@ impl Player {
         }
 
         Ok(())
-    }
-
-    const fn set_play_only_selected_track(&mut self, enable: bool) {
-        self.play_only_selected_track = enable;
     }
 
     async fn broadcast_tracklist(&self, mut tracklist: Tracklist) -> AppResult<()> {
@@ -687,16 +680,15 @@ impl Player {
         self.restart_queue(tracklist, QueueStart::Always).await
     }
 
-    async fn play_album(
-        &mut self,
-        album_id: &str,
-        index: usize,
-        from_selection: bool,
-    ) -> AppResult<()> {
+    async fn play_album(&mut self, album_id: &str, index: usize) -> AppResult<()> {
         let album: Album = self.client.album(album_id).await?;
 
-        let only_selected = from_selection && self.play_only_selected_track;
-        let (tracks, start_index) = tracks_to_queue(album.tracks, index, only_selected);
+        let unstreamable_tracks_to_index = album
+            .tracks
+            .iter()
+            .take(index)
+            .filter(|t| !t.available)
+            .count();
 
         let mut tracklist = Tracklist::new(
             TracklistType::Album(AlbumTracklist {
@@ -704,23 +696,18 @@ impl Player {
                 id: album.id,
                 image: Some(album.image),
             }),
-            tracks_to_queue_items(tracks),
+            tracks_to_queue_items(album.tracks.into_iter().filter(|t| t.available).collect()),
         );
 
-        tracklist.skip_to_track(start_index);
+        tracklist.skip_to_track(index.saturating_sub(unstreamable_tracks_to_index));
         self.restart_queue(tracklist, QueueStart::Always).await
     }
 
-    async fn play_top_tracks(
-        &mut self,
-        artist_id: u32,
-        index: usize,
-        from_selection: bool,
-    ) -> AppResult<()> {
+    async fn play_top_tracks(&mut self, artist_id: u32, index: usize) -> AppResult<()> {
         let artist = self.client.artist_page(artist_id).await?;
-
-        let only_selected = from_selection && self.play_only_selected_track;
-        let (tracks, start_index) = tracks_to_queue(artist.top_tracks, index, only_selected);
+        let tracks = artist.top_tracks;
+        let unstreamable_tracks_to_index =
+            tracks.iter().take(index).filter(|t| !t.available).count();
 
         let mut tracklist = Tracklist::new(
             TracklistType::TopTracks(TopTracklist {
@@ -728,10 +715,10 @@ impl Player {
                 id: artist_id,
                 image: artist.image,
             }),
-            tracks_to_queue_items(tracks),
+            tracks_to_queue_items(tracks.into_iter().filter(|t| t.available).collect()),
         );
 
-        tracklist.skip_to_track(start_index);
+        tracklist.skip_to_track(index.saturating_sub(unstreamable_tracks_to_index));
         self.restart_queue(tracklist, QueueStart::Always).await
     }
 
@@ -740,18 +727,21 @@ impl Player {
         tracks: Vec<Track>,
         shuffle: bool,
         index: usize,
-        from_selection: bool,
     ) -> AppResult<()> {
-        let only_selected = from_selection && self.play_only_selected_track && !shuffle;
-        let (mut tracks, mut start_index) = tracks_to_queue(tracks, index, only_selected);
+        let unstreamable_tracks_to_index = if shuffle {
+            0
+        } else {
+            tracks.iter().take(index).filter(|t| !t.available).count()
+        };
+
+        let mut tracks: Vec<_> = tracks.into_iter().filter(|t| t.available).collect();
 
         if shuffle {
             tracks.shuffle(&mut rand::rng());
-            start_index = index;
         }
 
         let mut tracklist = Tracklist::new(TracklistType::Tracks, tracks_to_queue_items(tracks));
-        tracklist.skip_to_track(start_index);
+        tracklist.skip_to_track(index.saturating_sub(unstreamable_tracks_to_index));
         self.restart_queue(tracklist, QueueStart::Always).await
     }
 
@@ -760,18 +750,30 @@ impl Player {
         playlist_id: u32,
         index: usize,
         shuffle: bool,
-        from_selection: bool,
     ) -> AppResult<()> {
         let playlist = self.client.playlist(playlist_id).await?;
 
-        let only_selected = from_selection && self.play_only_selected_track && !shuffle;
-        let (tracks, mut start_index) = tracks_to_queue(playlist.tracks, index, only_selected);
+        let unstreamable_tracks_to_index = if shuffle {
+            0
+        } else {
+            playlist
+                .tracks
+                .iter()
+                .take(index)
+                .filter(|t| !t.available)
+                .count()
+        };
 
-        let mut queue: Vec<QueueItem> = tracks_to_queue_items(tracks);
+        let mut queue: Vec<QueueItem> = tracks_to_queue_items(
+            playlist
+                .tracks
+                .into_iter()
+                .filter(|t| t.available)
+                .collect(),
+        );
 
         if shuffle {
             queue.shuffle(&mut rand::rng());
-            start_index = index;
         }
 
         let mut tracklist = Tracklist::new(
@@ -783,7 +785,7 @@ impl Player {
             queue,
         );
 
-        tracklist.skip_to_track(start_index);
+        tracklist.skip_to_track(index.saturating_sub(unstreamable_tracks_to_index));
 
         self.restart_queue(tracklist, QueueStart::Always).await
     }
@@ -890,29 +892,14 @@ impl Player {
         }
 
         match notification {
-            ControlCommand::Album {
-                id,
-                index,
-                from_selection,
-            } => {
-                self.play_album(&id, index, from_selection).await?;
+            ControlCommand::Album { id, index } => {
+                self.play_album(&id, index).await?;
             }
-            ControlCommand::Playlist {
-                id,
-                index,
-                shuffle,
-                from_selection,
-            } => {
-                self.play_playlist(id, index, shuffle, from_selection)
-                    .await?;
+            ControlCommand::Playlist { id, index, shuffle } => {
+                self.play_playlist(id, index, shuffle).await?;
             }
-            ControlCommand::ArtistTopTracks {
-                artist_id,
-                index,
-                from_selection,
-            } => {
-                self.play_top_tracks(artist_id, index, from_selection)
-                    .await?;
+            ControlCommand::ArtistTopTracks { artist_id, index } => {
+                self.play_top_tracks(artist_id, index).await?;
             }
             ControlCommand::Track { id } => {
                 self.play_track(id).await?;
@@ -921,10 +908,8 @@ impl Player {
                 tracks,
                 shuffle,
                 index,
-                from_selection,
             } => {
-                self.play_tracks(tracks, shuffle, index, from_selection)
-                    .await?;
+                self.play_tracks(tracks, shuffle, index).await?;
             }
             ControlCommand::Next => {
                 self.next().await?;
@@ -961,9 +946,6 @@ impl Player {
             }
             ControlCommand::SetAutoPlay { enable } => {
                 self.set_auto_play(enable)?;
-            }
-            ControlCommand::SetPlayOnlySelectedTrack { enable } => {
-                self.set_play_only_selected_track(enable);
             }
             ControlCommand::RemoveIndexFromQueue { index } => {
                 self.remove_index_from_queue(index).await?;
@@ -1139,21 +1121,6 @@ fn known_item(tracklist: &Tracklist, item: NewQueueItem) -> Option<QueueItem> {
         .cloned()
 }
 
-/// The available tracks to queue and the position to start at, given the full list and the index
-/// of the track the user picked in it. With `only_selected` the queue is just that track; if the
-/// picked track is unavailable (or the index is out of range) the whole available list is queued
-/// instead, so a different track is never played in its place.
-fn tracks_to_queue(tracks: Vec<Track>, index: usize, only_selected: bool) -> (Vec<Track>, usize) {
-    if only_selected && let Some(selected) = tracks.get(index).filter(|track| track.available) {
-        return (vec![selected.clone()], 0);
-    }
-
-    let unstreamable_tracks_to_index = tracks.iter().take(index).filter(|t| !t.available).count();
-    let tracks = tracks.into_iter().filter(|t| t.available).collect();
-
-    (tracks, index.saturating_sub(unstreamable_tracks_to_index))
-}
-
 fn tracks_to_queue_items(tracks: Vec<Track>) -> Vec<QueueItem> {
     tracks
         .into_iter()
@@ -1168,7 +1135,6 @@ fn tracks_to_queue_items(tracks: Vec<Track>) -> Vec<QueueItem> {
         .collect()
 }
 
-#[allow(clippy::unwrap_used)]
 /// Saves a change made while playing, from any source, so it is the value on the next start. A
 /// failed save is logged and the change still applies.
 fn save_to_config(setting: Setting) {
@@ -1178,76 +1144,5 @@ fn save_to_config(setting: Setting) {
 
     if let Err(error) = config::save(&path, &[setting]) {
         tracing::warn!("{error}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn track(id: u32, available: bool) -> Track {
-        Track {
-            id,
-            available,
-            ..Default::default()
-        }
-    }
-
-    fn ids(tracks: &[Track]) -> Vec<u32> {
-        tracks.iter().map(|t| t.id).collect()
-    }
-
-    #[test]
-    fn only_the_selected_track_is_queued_when_asked() {
-        let tracks = vec![track(1, true), track(2, true), track(3, true)];
-
-        let (queued, start) = tracks_to_queue(tracks, 1, true);
-
-        assert_eq!(ids(&queued), vec![2]);
-        assert_eq!(start, 0);
-    }
-
-    #[test]
-    fn the_selected_index_counts_unavailable_tracks_before_it() {
-        let tracks = vec![
-            track(1, false),
-            track(2, true),
-            track(3, false),
-            track(4, true),
-        ];
-
-        let (queued, start) = tracks_to_queue(tracks, 3, true);
-
-        assert_eq!(ids(&queued), vec![4]);
-        assert_eq!(start, 0);
-    }
-
-    #[test]
-    fn an_unavailable_selected_track_falls_back_to_queueing_everything() {
-        let tracks = vec![track(1, true), track(2, false), track(3, true)];
-
-        let (queued, start) = tracks_to_queue(tracks, 1, true);
-
-        assert_eq!(ids(&queued), vec![1, 3]);
-        assert_eq!(start, 1);
-    }
-
-    #[test]
-    fn an_out_of_range_selection_falls_back_to_queueing_everything() {
-        let tracks = vec![track(1, true), track(2, true)];
-
-        let (queued, _) = tracks_to_queue(tracks, 5, true);
-
-        assert_eq!(ids(&queued), vec![1, 2]);
-    }
-
-    #[test]
-    fn without_only_selected_everything_available_is_queued_from_the_index() {
-        let tracks = vec![track(1, false), track(2, true), track(3, true)];
-
-        let (queued, start) = tracks_to_queue(tracks, 2, false);
-
-        assert_eq!(ids(&queued), vec![2, 3]);
-        assert_eq!(start, 1);
     }
 }

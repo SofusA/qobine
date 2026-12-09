@@ -223,16 +223,13 @@ impl TrackList {
 
                 match event_type {
                     TrackListEvent::Track => {
-                        controls.play_selected_track(self.items.filter(), index);
+                        controls.play_tracks(self.items.filter(), false, index);
                     }
-                    TrackListEvent::Album(id) => controls.play_album_track(&id, index),
-                    TrackListEvent::Playlist(id, true) => {
-                        controls.play_playlist(id, index, true);
+                    TrackListEvent::Album(id) => controls.play_album(&id, index),
+                    TrackListEvent::Playlist(id, shuffle) => {
+                        controls.play_playlist(id, index, shuffle);
                     }
-                    TrackListEvent::Playlist(id, false) => {
-                        controls.play_playlist_track(id, index);
-                    }
-                    TrackListEvent::Artist(id) => controls.play_top_track(id, index),
+                    TrackListEvent::Artist(id) => controls.play_top_tracks(id, index),
                 }
 
                 Ok(Output::Consumed)

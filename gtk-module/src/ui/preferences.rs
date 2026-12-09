@@ -451,7 +451,6 @@ fn queue_group(
     auto_play.set_active(settings.borrow().config.auto_play);
 
     auto_play.connect_active_notify({
-        let controls = controls.clone();
         let settings = settings.clone();
         let ui_event_sender = ui_event_sender.clone();
 
@@ -467,27 +466,6 @@ fn queue_group(
     });
 
     group.add(&auto_play);
-
-    let play_only_selected_track = adw::SwitchRow::new();
-    play_only_selected_track.set_title("Play only the selected track");
-    play_only_selected_track.set_active(settings.borrow().config.play_only_selected_track);
-
-    play_only_selected_track.connect_active_notify({
-        let settings = settings.clone();
-        let ui_event_sender = ui_event_sender.clone();
-
-        move |row| {
-            let enable = row.is_active();
-
-            controls.set_play_only_selected_track(enable);
-
-            save_edit(&settings, &ui_event_sender, |config| {
-                config.play_only_selected_track = enable;
-            });
-        }
-    });
-
-    group.add(&play_only_selected_track);
     group
 }
 

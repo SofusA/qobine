@@ -71,7 +71,7 @@ async fn play_favorite_track(
     let favorites = ok_or_send_error_toast(&state, state.get_favorites().await)?;
     state
         .controls
-        .play_selected_track(&favorites.tracks, track_index);
+        .play_tracks(&favorites.tracks, false, track_index);
 
     Ok(().into_response())
 }

@@ -99,7 +99,7 @@ impl ArtistDetailPage {
         let scaffold = build_detail_scaffold(&header.header_section, {
             let controls = controls.clone();
             move |index| {
-                controls.play_top_track(artist_id, index);
+                controls.play_top_tracks(artist_id, index);
             }
         });
 
