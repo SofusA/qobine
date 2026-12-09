@@ -36,6 +36,9 @@ pub struct NowPlayingBar {
     progress_current_label: gtk::Label,
     progress_total_label: gtk::Label,
 
+    bit_depth_row: adw::ActionRow,
+    sampling_rate_row: adw::ActionRow,
+
     connect_button: gtk::MenuButton,
     available_devices: Rc<RefCell<Vec<SharedPlaybackDevice>>>,
 
@@ -58,14 +61,63 @@ impl NowPlayingBar {
         let setting_volume_from_backend = Rc::new(Cell::new(false));
         let available_devices = Rc::new(RefCell::new(Vec::<SharedPlaybackDevice>::new()));
 
+        let bit_depth_row = adw::ActionRow::builder()
+            .title("Bit depth")
+            .subtitle("Unknown")
+            .build();
+
+        let sampling_rate_row = adw::ActionRow::builder()
+            .title("Sample rate")
+            .subtitle("Unknown")
+            .build();
+
+        let track_info_group = adw::PreferencesGroup::new();
+        track_info_group.add(&bit_depth_row);
+        track_info_group.add(&sampling_rate_row);
+
+        let track_info_content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .margin_top(12)
+            .margin_bottom(12)
+            .margin_start(12)
+            .margin_end(12)
+            .width_request(280)
+            .build();
+
+        track_info_content.append(&track_info_group);
+
+        let track_info_popover = gtk::Popover::builder()
+            .child(&track_info_content)
+            .has_arrow(true)
+            .build();
+
+        let track_info_button = gtk::MenuButton::builder()
+            .icon_name("info-outline-symbolic")
+            .tooltip_text("Track information")
+            .css_classes(vec!["flat", "circular"])
+            .valign(gtk::Align::Center)
+            .popover(&track_info_popover)
+            .build();
+
         let title_label = gtk::Label::builder()
-            .halign(gtk::Align::Fill)
+            .halign(gtk::Align::Start)
+            .hexpand(false)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .wrap(false)
-            .xalign(0.5)
+            .xalign(0.0)
             .css_classes(vec!["title-3"])
             .max_width_chars(30)
             .build();
+
+        let title_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk::Align::Center)
+            .hexpand(false)
+            .build();
+
+        title_box.append(&title_label);
+        title_box.append(&track_info_button);
 
         let subtitle_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -80,7 +132,7 @@ impl NowPlayingBar {
             .valign(gtk::Align::Fill)
             .build();
 
-        track_info_box.append(&title_label);
+        track_info_box.append(&title_box);
         track_info_box.append(&track_info_spacer);
         track_info_box.append(&subtitle_box);
 
@@ -370,6 +422,8 @@ impl NowPlayingBar {
         Self {
             revealer,
             track_title_label: title_label,
+            bit_depth_row,
+            sampling_rate_row,
             subtitle_box,
             cover,
             play_button,
@@ -430,6 +484,23 @@ impl NowPlayingBar {
         .cloned();
 
         self.track_title_label.set_text(&track.title);
+        let bit_depth = track
+            .bit_depth
+            .map_or_else(|| "Unknown".to_string(), |value| format!("{value}-bit"));
+
+        let sampling_rate = track.sampling_rate.map_or_else(
+            || "Unknown".to_string(),
+            |value| {
+                if value >= 1000.0 {
+                    format!("{:.1} kHz", value / 1000.0)
+                } else {
+                    format!("{value:.1} Hz")
+                }
+            },
+        );
+
+        self.bit_depth_row.set_subtitle(&bit_depth);
+        self.sampling_rate_row.set_subtitle(&sampling_rate);
 
         while let Some(child) = self.subtitle_box.first_child() {
             self.subtitle_box.remove(&child);
