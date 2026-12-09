@@ -1,5 +1,6 @@
 ## Fixes
 - Parses malformed copy-write symbols from qobuz api
+- Fixes issues with loading images in gtk app
 
 ## Core player
 - Settings are moved from the database to a config file, `~/.config/qobine/config.toml`

@@ -25,6 +25,7 @@ libadwaita = {version = "0.9" , features = ["v1_9"] }
 glib = "0.22"
 webkit6 = "0.6"
 
+reqwest.workspace = true
 url.workspace = true
 tokio.workspace = true
 futures.workspace = true

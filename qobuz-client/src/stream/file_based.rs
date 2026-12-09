@@ -4,7 +4,7 @@ use crate::{Error, Result, stream::flac_source_stream::SeekableStreamReader};
 
 use stream_download::http::HttpStream;
 use stream_download::http::reqwest::{Client as SdClient, Url as SdUrl};
-use stream_download::source::SourceStream;
+use stream_download::source::{ContentLength, SourceStream};
 use stream_download::{Settings, StreamDownload};
 
 use crate::stream::passthrough_storage::PassthroughStorageProvider;
@@ -23,7 +23,11 @@ pub async fn stream_track_file_based(
             message: format!("failed to open HTTP stream: {e}"),
         })?;
 
-    let content_length = stream.content_length().unwrap_or(0);
+    let content_length = match stream.content_length() {
+        ContentLength::Static(len) => len,
+        ContentLength::Dynamic(_dynamic_length) => 0,
+        ContentLength::Unknown => 0,
+    };
 
     let partial_path = cache_path.with_extension("partial");
     let provider = PassthroughStorageProvider {
