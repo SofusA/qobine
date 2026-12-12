@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "update credentials set disconnect_password = ?1 where rowid = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "34b04af2521c6b917adfe153f288d43ecc4299bf95a98ae8eaa7e81e2879f224"
+}

@@ -22,6 +22,7 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use crate::{
     AppResult,
     client::StreamClient,
+    config::{self, Setting},
     database::Database,
     downloader::{DownloadResult, Downloader},
     error::PlayerError,
@@ -346,9 +347,14 @@ impl Player {
         Ok(())
     }
 
-    async fn set_auto_play(&self, enable: bool) -> AppResult<()> {
+    fn set_auto_play(&self, enable: bool) -> AppResult<()> {
+        let changed = *self.auto_play.borrow() != enable;
         self.auto_play.send(enable)?;
-        self.database.set_auto_play(enable).await?;
+
+        if changed {
+            save_to_config(Setting::AutoPlay(enable));
+        }
+
         Ok(())
     }
 
@@ -939,7 +945,7 @@ impl Player {
                 self.set_volume(volume).await?;
             }
             ControlCommand::SetAutoPlay { enable } => {
-                self.set_auto_play(enable).await?;
+                self.set_auto_play(enable)?;
             }
             ControlCommand::RemoveIndexFromQueue { index } => {
                 self.remove_index_from_queue(index).await?;
@@ -962,21 +968,21 @@ impl Player {
             }
             ControlCommand::StreamingConfiguration { configuration } => match configuration {
                 StreamingConfiguration::SetMaxAudioQuality { new_quality } => {
-                    self.database.set_max_audio_quality(new_quality).await?;
+                    let changed = self.client.max_audio_quality().await != new_quality;
                     self.client.set_max_audio_quality(new_quality).await;
+
+                    if changed {
+                        save_to_config(Setting::MaxAudioQuality(new_quality));
+                    }
                 }
                 StreamingConfiguration::SetAudioCacheDirectory { new_directory } => {
                     let new_directory = expand_tilde(&new_directory);
-                    self.database.set_cache_directory(&new_directory).await?;
                     self.downloader.set_audio_cache_dir(new_directory);
                 }
                 StreamingConfiguration::UseFileBasedStreaming {
                     use_file_based_streaming,
                 } => {
                     tracing::info!("Using file based streaming: {use_file_based_streaming}");
-                    self.database
-                        .set_use_file_based_streaming(use_file_based_streaming)
-                        .await?;
                     self.client
                         .use_file_based_streaming(use_file_based_streaming)
                         .await?;
@@ -1127,4 +1133,16 @@ fn tracks_to_queue_items(tracks: Vec<Track>) -> Vec<QueueItem> {
             connect_id: None,
         })
         .collect()
+}
+
+/// Saves a change made while playing, from any source, so it is the value on the next start. A
+/// failed save is logged and the change still applies.
+fn save_to_config(setting: Setting) {
+    let Some(path) = config::config_path() else {
+        return;
+    };
+
+    if let Err(error) = config::save(&path, &[setting]) {
+        tracing::warn!("{error}");
+    }
 }

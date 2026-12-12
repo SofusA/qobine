@@ -1,9 +1,15 @@
-use cli_module::{ParsedDisconnect, SharedPlaybackConfig};
+use std::path::PathBuf;
+
+use cli_module::{ParsedDisconnect, SharedPlaybackConfig, save_settings};
 use controls_module::{ExitSender, controls::Controls};
 use crossterm::event::KeyModifiers;
 use player_module::{
     AudioQuality,
-    database::{Configuration, Database},
+    config::{
+        Config, SharedPlayback, SharedPlaybackMode as ConfigSharedPlaybackMode, changed_settings,
+    },
+    database::Database,
+    notification::Notification,
 };
 use ratatui::{
     crossterm::event::{Event, KeyCode, KeyEventKind},
@@ -14,7 +20,7 @@ use tokio::sync::{mpsc, watch};
 use tui_input::{Input, backend::crossterm::EventHandler};
 
 use crate::{
-    app::Output,
+    app::{NotificationList, Output},
     ui::{HIGHLIGHT_TEXT_STYLE, block, sidebar},
 };
 
@@ -68,6 +74,16 @@ enum SharedPlaybackMode {
     Disconnect,
 }
 
+impl From<ConfigSharedPlaybackMode> for SharedPlaybackMode {
+    fn from(mode: ConfigSharedPlaybackMode) -> Self {
+        match mode {
+            ConfigSharedPlaybackMode::None => Self::None,
+            ConfigSharedPlaybackMode::Connect => Self::Connect,
+            ConfigSharedPlaybackMode::Disconnect => Self::Disconnect,
+        }
+    }
+}
+
 impl SharedPlaybackMode {
     const fn next(self) -> Self {
         match self {
@@ -82,6 +98,16 @@ impl SharedPlaybackMode {
             Self::None => Self::Disconnect,
             Self::Connect => Self::None,
             Self::Disconnect => Self::Connect,
+        }
+    }
+
+    const fn incomplete_warning(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Connect => Some("Connect mode needs a device name, shared playback is off"),
+            Self::Disconnect => Some(
+                "Disconnect mode needs a server URL, password and device name, shared playback is off",
+            ),
         }
     }
 
@@ -120,7 +146,10 @@ enum PreferenceFocus {
 pub struct PreferencesState {
     exit_sender: ExitSender,
     audio_cache_ttl_sender: mpsc::UnboundedSender<u32>,
-    configuration: Configuration,
+    config_path: Option<PathBuf>,
+    /// The values last loaded from or written to the config file, the baseline for what changed.
+    saved: Config,
+    saved_disconnect_password: Option<String>,
 
     tab: PreferencesTab,
     pane: PreferencesPane,
@@ -138,63 +167,39 @@ pub struct PreferencesState {
     disconnect_server_url: Input,
     disconnect_password: Input,
     disconnect_device_name: Input,
-    shared_playback_saved_config: SharedPlaybackConfig,
 }
 
 impl PreferencesState {
     pub fn new(
         exit_sender: ExitSender,
         audio_cache_ttl_sender: mpsc::UnboundedSender<u32>,
-        configuration: Configuration,
+        config: Config,
+        config_path: Option<PathBuf>,
+        disconnect_password: Option<String>,
     ) -> Self {
-        let cache_path_value = configuration.cache_directory.to_string_lossy().to_string();
-        let cache_ttl_value = configuration.cache_ttl_hours.to_string();
-        let audio_quality = configuration.max_audio_quality;
-        let use_file_based_streaming = configuration.use_file_based_streaming;
-        let auto_play = configuration.auto_play;
+        let cache_path_value = config.cache_directory.to_string_lossy().to_string();
+        let cache_ttl_value = config.cache_ttl_hours.to_string();
+        let audio_quality = config.max_audio_quality;
+        let use_file_based_streaming = config.use_file_based_streaming;
+        let auto_play = config.auto_play;
 
-        let connect_enabled = configuration.enable_connect;
-        let disconnect_enabled = configuration.enable_disconnect;
+        let shared_playback_mode = SharedPlaybackMode::from(config.shared_playback.mode);
+        let device_name_value = config.shared_playback.device_name.clone();
 
-        let device_name_value = configuration.device_name.clone().unwrap_or_default();
-
-        let disconnect_server_url_value = configuration
+        let disconnect_server_url_value = config
+            .shared_playback
             .disconnect_server_url
             .clone()
             .unwrap_or_default();
 
-        let disconnect_password_value = configuration
-            .disconnect_password
-            .clone()
-            .unwrap_or_default();
-
-        let shared_playback_saved_config =
-            if connect_enabled && !device_name_value.trim().is_empty() {
-                SharedPlaybackConfig::Connect(device_name_value.trim().to_string())
-            } else if disconnect_enabled
-                && !disconnect_server_url_value.trim().is_empty()
-                && !disconnect_password_value.trim().is_empty()
-                && !device_name_value.trim().is_empty()
-            {
-                SharedPlaybackConfig::Disconnect(ParsedDisconnect {
-                    server_url: disconnect_server_url_value.trim().to_string(),
-                    password: disconnect_password_value.trim().to_string(),
-                    device_name: device_name_value.trim().to_string(),
-                })
-            } else {
-                SharedPlaybackConfig::None
-            };
-
-        let shared_playback_mode = match &shared_playback_saved_config {
-            SharedPlaybackConfig::Connect(_) => SharedPlaybackMode::Connect,
-            SharedPlaybackConfig::Disconnect(_) => SharedPlaybackMode::Disconnect,
-            SharedPlaybackConfig::None => SharedPlaybackMode::None,
-        };
+        let disconnect_password_value = disconnect_password.clone().unwrap_or_default();
 
         Self {
             exit_sender,
             audio_cache_ttl_sender,
-            configuration,
+            config_path,
+            saved: config,
+            saved_disconnect_password: disconnect_password,
             cache_path_input: Input::default().with_value(cache_path_value),
             cache_ttl_input: Input::default().with_value(cache_ttl_value),
             audio_quality,
@@ -205,7 +210,6 @@ impl PreferencesState {
             disconnect_server_url: Input::default().with_value(disconnect_server_url_value),
             disconnect_password: Input::default().with_value(disconnect_password_value),
             disconnect_device_name: Input::default().with_value(device_name_value),
-            shared_playback_saved_config,
             tab: PreferencesTab::default(),
             pane: PreferencesPane::default(),
             field: PreferenceFocus::default(),
@@ -561,14 +565,20 @@ impl PreferencesState {
         controls: &Controls,
         database: &Database,
         shared_playback_config_sender: &watch::Sender<SharedPlaybackConfig>,
+        notifications: &mut NotificationList,
     ) -> Output {
         match event {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
                 if key_event.code == KeyCode::Char('s')
                     && key_event.modifiers.contains(KeyModifiers::CONTROL)
                 {
-                    self.save_all_settings(controls, database, shared_playback_config_sender)
-                        .await;
+                    self.save_all_settings(
+                        controls,
+                        database,
+                        shared_playback_config_sender,
+                        notifications,
+                    )
+                    .await;
 
                     return Output::Consumed;
                 }
@@ -825,75 +835,55 @@ impl PreferencesState {
         controls: &Controls,
         database: &Database,
         shared_playback_config_sender: &watch::Sender<SharedPlaybackConfig>,
+        notifications: &mut NotificationList,
     ) {
-        let cache_directory = self.cache_path_input.value().trim().to_string();
-        let cache_ttl_hours = self.parse_cache_ttl();
+        let edited = self.edited_config();
+        let settings = changed_settings(&self.saved, &edited);
 
-        if !cache_directory.is_empty() {
-            controls.set_audio_cache_directory(cache_directory.clone().into());
-            self.configuration.cache_directory = cache_directory.into();
-        }
-
-        let _ = self.audio_cache_ttl_sender.send(cache_ttl_hours);
-        self.configuration.cache_ttl_hours = cache_ttl_hours;
-
-        controls.set_audio_max_quality(self.audio_quality);
-        self.configuration.max_audio_quality = self.audio_quality;
-
-        controls.set_use_file_based_streaming(self.use_file_based_streaming);
-        self.configuration.use_file_based_streaming = self.use_file_based_streaming;
-
-        controls.set_auto_play(self.auto_play);
-        self.configuration.auto_play = self.auto_play;
+        controls.set_audio_cache_directory(edited.cache_directory.clone());
+        _ = self.audio_cache_ttl_sender.send(edited.cache_ttl_hours);
+        controls.set_audio_max_quality(edited.max_audio_quality);
+        controls.set_use_file_based_streaming(edited.use_file_based_streaming);
+        controls.set_auto_play(edited.auto_play);
 
         let shared_playback_config = self.shared_playback_config();
 
-        let _ = shared_playback_config_sender.send(shared_playback_config.clone());
+        if shared_playback_config == SharedPlaybackConfig::None
+            && let Some(warning) = self.shared_playback_mode.incomplete_warning()
+        {
+            notifications.push(Notification::Warning(warning.to_string()));
+        }
 
-        self.shared_playback_saved_config = shared_playback_config.clone();
+        _ = shared_playback_config_sender.send(shared_playback_config);
 
-        let disconnect_enabled =
-            matches!(shared_playback_config, SharedPlaybackConfig::Disconnect(_));
+        if let Some(warning) = save_settings(self.config_path.as_deref(), &settings) {
+            notifications.push(Notification::Warning(warning));
+        } else {
+            self.saved = edited;
+        }
 
-        self.configuration.enable_disconnect = disconnect_enabled;
-        self.configuration.disconnect_server_url =
-            trimmed_optional_value(&self.disconnect_server_url);
-        self.configuration.disconnect_password = trimmed_optional_value(&self.disconnect_password);
+        self.save_disconnect_password(database, notifications).await;
+    }
 
-        match &shared_playback_config {
-            SharedPlaybackConfig::Disconnect(config) => {
-                self.configuration.enable_connect = false;
-                self.configuration.enable_disconnect = true;
-                self.configuration.device_name = Some(config.device_name.clone());
+    /// Stores the password in the database, the only preference that is not kept in the config
+    /// file, and only when it changed.
+    async fn save_disconnect_password(
+        &mut self,
+        database: &Database,
+        notifications: &mut NotificationList,
+    ) {
+        let password = trimmed_optional_value(&self.disconnect_password);
 
-                let _ = database
-                    .set_disconnect_config(
-                        &config.server_url,
-                        &config.password,
-                        &config.device_name,
-                    )
-                    .await;
+        if password == self.saved_disconnect_password {
+            return;
+        }
 
-                let _ = database.set_connect_enabled(false).await;
-                let _ = database.set_disconnect_enabled(true).await;
-            }
-
-            SharedPlaybackConfig::Connect(device_name) => {
-                self.configuration.enable_connect = true;
-                self.configuration.enable_disconnect = false;
-                self.configuration.device_name = Some(device_name.clone());
-
-                let _ = database.set_device_name(device_name).await;
-                let _ = database.set_connect_enabled(true).await;
-                let _ = database.set_disconnect_enabled(false).await;
-            }
-
-            SharedPlaybackConfig::None => {
-                self.configuration.enable_connect = false;
-                self.configuration.enable_disconnect = false;
-
-                let _ = database.set_connect_enabled(false).await;
-                let _ = database.set_disconnect_enabled(false).await;
+        match database.set_disconnect_password(password.as_deref()).await {
+            Ok(()) => self.saved_disconnect_password = password,
+            Err(err) => {
+                notifications.push(Notification::Warning(format!(
+                    "Unable to save the disconnect password: {err}"
+                )));
             }
         }
     }
@@ -905,26 +895,44 @@ impl PreferencesState {
             return 0;
         }
 
-        value
-            .parse::<u32>()
-            .unwrap_or(self.configuration.cache_ttl_hours)
+        value.parse::<u32>().unwrap_or(self.saved.cache_ttl_hours)
+    }
+
+    /// The values as currently entered; the selected shared playback mode is kept even when its
+    /// inputs are too incomplete to run.
+    fn edited_config(&self) -> Config {
+        let cache_directory = self.cache_path_input.value().trim();
+
+        let (mode, device_name) = selected_mode_and_device_name(
+            self.shared_playback_mode,
+            self.connect_device_name.value(),
+            self.disconnect_device_name.value(),
+            &self.saved.shared_playback.device_name,
+        );
+
+        Config {
+            max_audio_quality: self.audio_quality,
+            use_file_based_streaming: self.use_file_based_streaming,
+            cache_directory: if cache_directory.is_empty() {
+                self.saved.cache_directory.clone()
+            } else {
+                PathBuf::from(cache_directory)
+            },
+            cache_ttl_hours: self.parse_cache_ttl(),
+            auto_play: self.auto_play,
+            shared_playback: SharedPlayback {
+                mode,
+                device_name,
+                disconnect_server_url: trimmed_optional_value(&self.disconnect_server_url),
+            },
+        }
     }
 
     fn has_unsaved_changes(&self) -> bool {
-        self.cache_directory_has_unsaved_changes()
-            || self.cache_ttl_has_unsaved_changes()
-            || self.audio_quality != self.configuration.max_audio_quality
-            || self.use_file_based_streaming != self.configuration.use_file_based_streaming
-            || self.auto_play != self.configuration.auto_play
-            || self.shared_playback_config() != self.shared_playback_saved_config
-    }
+        let edited = self.edited_config();
 
-    fn cache_directory_has_unsaved_changes(&self) -> bool {
-        self.cache_path_input.value().trim() != self.configuration.cache_directory.to_string_lossy()
-    }
-
-    fn cache_ttl_has_unsaved_changes(&self) -> bool {
-        self.parse_cache_ttl() != self.configuration.cache_ttl_hours
+        !changed_settings(&self.saved, &edited).is_empty()
+            || trimmed_optional_value(&self.disconnect_password) != self.saved_disconnect_password
     }
 
     fn shared_playback_config(&self) -> SharedPlaybackConfig {
@@ -974,6 +982,35 @@ fn trimmed_optional_value(value: &Input) -> Option<String> {
     }
 }
 
+/// The mode to save and the device name that goes with it; an empty device name input keeps the
+/// saved one, and with shared playback off the saved name is left alone.
+fn selected_mode_and_device_name(
+    mode: SharedPlaybackMode,
+    connect_device_name: &str,
+    disconnect_device_name: &str,
+    saved_device_name: &str,
+) -> (ConfigSharedPlaybackMode, String) {
+    let entered = match mode {
+        SharedPlaybackMode::None => "",
+        SharedPlaybackMode::Connect => connect_device_name.trim(),
+        SharedPlaybackMode::Disconnect => disconnect_device_name.trim(),
+    };
+
+    let device_name = if entered.is_empty() {
+        saved_device_name.to_string()
+    } else {
+        entered.to_string()
+    };
+
+    let mode = match mode {
+        SharedPlaybackMode::None => ConfigSharedPlaybackMode::None,
+        SharedPlaybackMode::Connect => ConfigSharedPlaybackMode::Connect,
+        SharedPlaybackMode::Disconnect => ConfigSharedPlaybackMode::Disconnect,
+    };
+
+    (mode, device_name)
+}
+
 const fn next_audio_quality(current: AudioQuality) -> AudioQuality {
     match current {
         AudioQuality::Mp3 => AudioQuality::CD,
@@ -989,5 +1026,69 @@ const fn previous_audio_quality(current: AudioQuality) -> AudioQuality {
         AudioQuality::CD => AudioQuality::Mp3,
         AudioQuality::HIFI96 => AudioQuality::CD,
         AudioQuality::HIFI192 => AudioQuality::HIFI96,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with(config: Config, password: Option<String>) -> PreferencesState {
+        let (exit_sender, _) = tokio::sync::broadcast::channel(1);
+        let (ttl_sender, _) = mpsc::unbounded_channel();
+
+        PreferencesState::new(exit_sender, ttl_sender, config, None, password)
+    }
+
+    #[test]
+    fn incomplete_disconnect_keeps_disconnect_as_the_saved_mode() {
+        let (mode, _) =
+            selected_mode_and_device_name(SharedPlaybackMode::Disconnect, "", "kitchen", "qobine");
+
+        assert_eq!(mode, ConfigSharedPlaybackMode::Disconnect);
+    }
+
+    #[test]
+    fn an_empty_device_name_keeps_the_saved_one() {
+        let (_, device_name) =
+            selected_mode_and_device_name(SharedPlaybackMode::Disconnect, "x", "  ", "qobine");
+
+        assert_eq!(device_name, "qobine");
+    }
+
+    #[test]
+    fn connect_uses_the_connect_device_name() {
+        let (mode, device_name) = selected_mode_and_device_name(
+            SharedPlaybackMode::Connect,
+            " living room ",
+            "kitchen",
+            "qobine",
+        );
+
+        assert_eq!(mode, ConfigSharedPlaybackMode::Connect);
+        assert_eq!(device_name, "living room");
+    }
+
+    #[test]
+    fn disabled_keeps_the_saved_device_name() {
+        let (mode, device_name) = selected_mode_and_device_name(
+            SharedPlaybackMode::None,
+            "living room",
+            "kitchen",
+            "qobine",
+        );
+
+        assert_eq!(mode, ConfigSharedPlaybackMode::None);
+        assert_eq!(device_name, "qobine");
+    }
+
+    #[test]
+    fn an_incomplete_disconnect_config_is_not_an_unsaved_change() {
+        let mut config = Config::default();
+        config.shared_playback.mode = ConfigSharedPlaybackMode::Disconnect;
+
+        let state = state_with(config, None);
+
+        assert!(!state.has_unsaved_changes());
     }
 }

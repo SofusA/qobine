@@ -246,6 +246,10 @@ impl StreamClient {
         Ok(cell.write().await)
     }
 
+    pub async fn max_audio_quality(&self) -> AudioQuality {
+        *self.max_audio_quality.read().await
+    }
+
     pub async fn set_max_audio_quality(&self, new_quality: AudioQuality) {
         let mut max_audio_quality = self.max_audio_quality.write().await;
         *max_audio_quality = new_quality;
